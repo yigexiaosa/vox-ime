@@ -1,0 +1,63 @@
+name: CI
+on: [push, pull_request, workflow_call]
+permissions:
+  contents: read
+jobs:
+  hub-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r hub/requirements.txt
+      - run: PYTHONPATH=hub python -m pytest hub/tests -v
+  pc-tests:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r pc/requirements.txt
+      - run: python -m pytest pc/tests -v -rs
+        env:
+          PYTHONUTF8: '1'
+  android-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - run: python -m pip install -r hub/requirements.txt
+      - run: python android/scripts/build_apk.py --test-only
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.1'
+          accept-android-sdk-licenses: false
+      - run: python android/scripts/build_apk.py --unsigned
+  docker-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and verify both services
+        run: |
+          set -euo pipefail
+          docker build -f hub/Dockerfile -t voxime-check hub
+          cp hub/.env.example hub/.env
+          sed -i 's/^HUB_AUTH_TOKEN=$/HUB_AUTH_TOKEN=ci-only/;s/^WEBDAV_PASSWORD=$/WEBDAV_PASSWORD=ci-only/' hub/.env
+          docker compose config --quiet
+          trap 'docker compose down' EXIT
+          docker compose up -d --build --wait --wait-timeout 90
+          curl -fsS http://127.0.0.1:8765/health | grep '"status":"ok"'
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8765/v1/history)" = 401
+          test "$(curl -sS -o /dev/null -w '%{http_code}' -X PROPFIND -H 'Depth: 0' -u voice:ci-only http://127.0.0.1:8767/rime/)" = 207

@@ -1,0 +1,666 @@
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index fcc089b60f79a3c9c446a2ab48e0a3a17f1baa8e..fb95f66a59cfc80cde93981cc13a21dc92eaff32 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -11,6 +11,8 @@
+         android:name="${applicationId}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"
+         tools:node="remove" />
+ 
++    <uses-permission android:name="android.permission.RECORD_AUDIO" />
++    <uses-permission android:name="com.crossime.companion.permission.VOICE_ENGINE" />
+     <uses-permission android:name="android.permission.VIBRATE" />
+     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+ 
+@@ -18,6 +20,7 @@
+     <queries tools:node="removeAll" />
+ 
+     <queries>
++        <package android:name="com.crossime.companion" />
+         <intent>
+             <action android:name="${applicationId}.plugin.MANIFEST" />
+         </intent>
+@@ -47,6 +50,11 @@
+         android:supportsRtl="true"
+         android:theme="@style/Theme.FcitxAppTheme"
+         tools:targetApi="33">
++        <activity
++            android:name=".input.voice.VoicePermissionActivity"
++            android:exported="false"
++            android:excludeFromRecents="true"
++            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+         <activity
+             android:name=".ui.setup.SetupActivity"
+             android:exported="false"
+diff --git a/app/src/main/java/org/fcitx/fcitx5/android/data/prefs/AppPrefs.kt b/app/src/main/java/org/fcitx/fcitx5/android/data/prefs/AppPrefs.kt
+index bed1cbfe6323b3448184bb98abf3da0475503a51..02fe3f1cdd7cf1bfdd8f98a3af00d6f1bab4f55d 100644
+--- a/app/src/main/java/org/fcitx/fcitx5/android/data/prefs/AppPrefs.kt
++++ b/app/src/main/java/org/fcitx/fcitx5/android/data/prefs/AppPrefs.kt
+@@ -173,7 +173,7 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
+         val spaceKeyLongPressBehavior = enumList(
+             R.string.space_long_press_behavior,
+             "space_long_press_behavior",
+-            SpaceLongPressBehavior.None
++            SpaceLongPressBehavior.Voice
+         )
+         val spaceSwipeMoveCursor =
+             switch(R.string.space_swipe_move_cursor, "space_swipe_move_cursor", true)
+diff --git a/app/src/main/java/org/fcitx/fcitx5/android/input/FcitxInputMethodService.kt b/app/src/main/java/org/fcitx/fcitx5/android/input/FcitxInputMethodService.kt
+index 277f0c4c576a36413bcefc9b256e565eac39af80..a49ac826d83afebb2293f4609f29890b8bacc7f4 100644
+--- a/app/src/main/java/org/fcitx/fcitx5/android/input/FcitxInputMethodService.kt
++++ b/app/src/main/java/org/fcitx/fcitx5/android/input/FcitxInputMethodService.kt
+@@ -127,6 +127,20 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
+     private val composing = CursorRange()
+     private var composingText = FormattedText.Empty
+ 
++    fun prepareVoiceInput() {
++        finishComposing()
++        postFcitxJob { focusOutIn() }
++    }
++
++    fun predictVoiceCursor(position: Int) {
++        if (position >= 0) selection.predict(position)
++    }
++
++    override fun onWindowHidden() {
++        inputView?.voiceController?.cancel()
++        super.onWindowHidden()
++    }
++
+     private fun resetComposingState() {
+         composing.clear()
+         composingText = FormattedText.Empty
+@@ -303,7 +317,7 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
+                 }
+             }
+             is FcitxEvent.ClientPreeditEvent -> {
+-                updateComposingText(event.data)
++                if (inputView?.voiceController?.active != true) updateComposingText(event.data)
+             }
+             is FcitxEvent.DeleteSurroundingEvent -> {
+                 val (before, after) = event.data
+@@ -727,6 +741,7 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
+     }
+ 
+     override fun onStartInput(attribute: EditorInfo, restarting: Boolean) {
++        inputView?.voiceController?.cancel()
+         // update selection as soon as possible
+         // sometimes when restarting input, onUpdateSelection happens before onStartInput, and
+         // initialSel{Start,End} is outdated. but it's the client app's responsibility to send
+@@ -787,6 +802,12 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
+         candidatesStart: Int,
+         candidatesEnd: Int
+     ) {
++        if (inputView?.voiceController?.active == true) {
++            if (!selection.consume(newSelStart, newSelEnd)) {
++                selection.resetTo(newSelStart, newSelEnd)
++            }
++            return
++        }
+         // onUpdateSelection can left behind when user types quickly enough, eg. long press backspace
+         cursorUpdateIndex += 1
+         Timber.d("onUpdateSelection: old=[$oldSelStart,$oldSelEnd] new=[$newSelStart,$newSelEnd] cand=[$candidatesStart,$candidatesEnd]")
+@@ -1050,6 +1071,7 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
+     }
+ 
+     override fun onFinishInputView(finishingInput: Boolean) {
++        inputView?.voiceController?.cancel()
+         Timber.d("onFinishInputView: finishingInput=$finishingInput")
+         decorLocationUpdated = false
+         inputDeviceMgr.onFinishInputView()
+@@ -1066,6 +1088,7 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
+     }
+ 
+     override fun onFinishInput() {
++        inputView?.voiceController?.cancel()
+         Timber.d("onFinishInput")
+         postFcitxJob {
+             focus(false)
+@@ -1074,6 +1097,7 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
+     }
+ 
+     override fun onUnbindInput() {
++        inputView?.voiceController?.cancel()
+         cachedKeyEvents.evictAll()
+         cachedKeyEventIndex = 0
+         cursorUpdateIndex = 0
+@@ -1086,6 +1110,7 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
+     }
+ 
+     override fun onDestroy() {
++        inputView?.voiceController?.cancel()
+         recreateInputViewPrefs.forEach {
+             it.unregisterOnChangeListener(recreateInputViewListener)
+         }
+diff --git a/app/src/main/java/org/fcitx/fcitx5/android/input/InputView.kt b/app/src/main/java/org/fcitx/fcitx5/android/input/InputView.kt
+index 261d81507bcc13c95dddcdf95ff23b60c780bb96..b792b1325a4a25c6698367b81b8b81008c5f7f9c 100644
+--- a/app/src/main/java/org/fcitx/fcitx5/android/input/InputView.kt
++++ b/app/src/main/java/org/fcitx/fcitx5/android/input/InputView.kt
+@@ -31,6 +31,7 @@ import org.fcitx.fcitx5.android.input.broadcast.PreeditEmptyStateComponent
+ import org.fcitx.fcitx5.android.input.broadcast.PunctuationComponent
+ import org.fcitx.fcitx5.android.input.broadcast.ReturnKeyDrawableComponent
+ import org.fcitx.fcitx5.android.input.candidates.horizontal.HorizontalCandidateComponent
++import org.fcitx.fcitx5.android.input.voice.CrossImeVoiceController
+ import org.fcitx.fcitx5.android.input.keyboard.CommonKeyActionListener
+ import org.fcitx.fcitx5.android.input.keyboard.KeyboardHeightPercentBase.DisplayMetrics
+ import org.fcitx.fcitx5.android.input.keyboard.KeyboardHeightPercentBase.RealSize
+@@ -102,6 +103,7 @@ class InputView(
+     private val returnKeyDrawable = ReturnKeyDrawableComponent()
+     private val preeditEmptyState = PreeditEmptyStateComponent()
+     private val preedit = PreeditComponent()
++    val voiceController = CrossImeVoiceController(service)
+     private val commonKeyActionListener = CommonKeyActionListener()
+     private val windowManager = InputWindowManager()
+     private val kawaiiBar = KawaiiBarComponent()
+@@ -123,6 +125,7 @@ class InputView(
+         scope += returnKeyDrawable
+         scope += preeditEmptyState
+         scope += preedit
++        scope += voiceController
+         scope += commonKeyActionListener
+         scope += windowManager
+         scope += kawaiiBar
+@@ -383,6 +386,7 @@ class InputView(
+     }
+ 
+     override fun onDetachedFromWindow() {
++        voiceController.cancel()
+         advancedPrefs.unregisterOnChangeListener(onKeyboardSizeChangeListener)
+         keyboardPrefs.unregisterOnChangeListener(onKeyboardSizeChangeListener)
+         // clear DynamicScope, implies that InputView should not be attached again after detached.
+diff --git a/app/src/main/java/org/fcitx/fcitx5/android/input/keyboard/BaseKeyboard.kt b/app/src/main/java/org/fcitx/fcitx5/android/input/keyboard/BaseKeyboard.kt
+index 84a21447c63a92f6099eede7c9c150a11b16e828..07adcd0f247148a893436fb472a97b3b78f93eec 100644
+--- a/app/src/main/java/org/fcitx/fcitx5/android/input/keyboard/BaseKeyboard.kt
++++ b/app/src/main/java/org/fcitx/fcitx5/android/input/keyboard/BaseKeyboard.kt
+@@ -8,6 +8,7 @@ import android.content.Context
+ import android.graphics.Rect
+ import android.view.MotionEvent
+ import android.view.View
++import org.fcitx.fcitx5.android.input.InputView
+ import androidx.annotation.CallSuper
+ import androidx.annotation.DrawableRes
+ import androidx.constraintlayout.widget.ConstraintLayout
+@@ -52,6 +53,15 @@ abstract class BaseKeyboard(
+     var keyActionListener: KeyActionListener? = null
+ 
+     private val prefs = AppPrefs.getInstance()
++    protected val voiceController get() = generateSequence(parent) { it.parent }
++        .filterIsInstance<InputView>().firstOrNull()?.voiceController
++
++    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
++        if (event.actionMasked == MotionEvent.ACTION_DOWN || event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
++            voiceController?.cancel()
++        }
++        return super.dispatchTouchEvent(event)
++    }
+ 
+     private val popupOnKeyPress by prefs.keyboard.popupOnKeyPress
+     private val expandKeypressArea by prefs.keyboard.expandKeypressArea
+@@ -160,6 +170,14 @@ abstract class BaseKeyboard(
+             }
+             if (def is SpaceKey) {
+                 spaceKeys.add(this)
++                onLongPressMotionListener = { motion ->
++                    val voice = this@BaseKeyboard.voiceController
++                    when (motion.actionMasked) {
++                        MotionEvent.ACTION_MOVE -> voice?.onSpaceLongPressMove(motion.y, this)
++                        MotionEvent.ACTION_UP -> voice?.onSpaceLongPressRelease(false)
++                        MotionEvent.ACTION_CANCEL -> voice?.onSpaceLongPressRelease(true)
++                    }
++                }
+                 swipeEnabled = spaceSwipeMoveCursor.getValue()
+                 swipeRepeatEnabled = true
+                 swipeThresholdX = selectionSwipeThreshold
+diff --git a/app/src/main/java/org/fcitx/fcitx5/android/input/keyboard/CommonKeyActionListener.kt b/app/src/main/java/org/fcitx/fcitx5/android/input/keyboard/CommonKeyActionListener.kt
+index 3847b97ff7a3f958a1c9551279d8da864eae3ad6..7b0ae2f50bc473fb46b11e7ccef22aa3851f5d6a 100644
+--- a/app/src/main/java/org/fcitx/fcitx5/android/input/keyboard/CommonKeyActionListener.kt
++++ b/app/src/main/java/org/fcitx/fcitx5/android/input/keyboard/CommonKeyActionListener.kt
+@@ -33,6 +33,7 @@ import org.fcitx.fcitx5.android.input.keyboard.KeyAction.SpaceLongPressAction
+ import org.fcitx.fcitx5.android.input.keyboard.KeyAction.SymAction
+ import org.fcitx.fcitx5.android.input.keyboard.KeyAction.UnicodeAction
+ import org.fcitx.fcitx5.android.input.picker.PickerWindow
++import org.fcitx.fcitx5.android.input.voice.CrossImeVoiceController
+ import org.fcitx.fcitx5.android.input.wm.InputWindowManager
+ import org.fcitx.fcitx5.android.utils.switchToNextIME
+ import org.mechdancer.dependency.Dependent
+@@ -51,6 +52,7 @@ class CommonKeyActionListener :
+     private val context by manager.context()
+     private val fcitx by manager.fcitx()
+     private val service by manager.inputMethodService()
++    private val voice: CrossImeVoiceController by manager.must()
+     private val preeditState: PreeditEmptyStateComponent by manager.must()
+     private val horizontalCandidate: HorizontalCandidateComponent by manager.must()
+     private val windowManager: InputWindowManager by manager.must()
+@@ -89,6 +91,7 @@ class CommonKeyActionListener :
+ 
+     val listener by lazy {
+         KeyActionListener { action, _ ->
++            if (action !is SpaceLongPressAction) voice.cancel()
+             when (action) {
+                 is FcitxKeyAction -> service.postFcitxJob {
+                     sendKey(action.act, action.states.states, action.code)
+@@ -172,6 +175,7 @@ class CommonKeyActionListener :
+                 }
+                 is SpaceLongPressAction -> {
+                     when (spaceKeyLongPressBehavior) {
++                        SpaceLongPressBehavior.Voice -> voice.onSpaceLongPressStart()
+                         SpaceLongPressBehavior.None -> {}
+                         SpaceLongPressBehavior.Enumerate -> service.postFcitxJob {
+                             enumerateIme()
+diff --git a/app/src/main/java/org/fcitx/fcitx5/android/input/keyboard/CustomGestureView.kt b/app/src/main/java/org/fcitx/fcitx5/android/input/keyboard/CustomGestureView.kt
+index b7680446944cd332c51a7b650b10335b91108248..d7d246b21f5a730e77f7fb86dd8a50327c8d29ec 100644
+--- a/app/src/main/java/org/fcitx/fcitx5/android/input/keyboard/CustomGestureView.kt
++++ b/app/src/main/java/org/fcitx/fcitx5/android/input/keyboard/CustomGestureView.kt
+@@ -87,6 +87,7 @@ open class CustomGestureView(ctx: Context) : FrameLayout(ctx) {
+     var onDoubleTapListener: ((View) -> Unit)? = null
+     var onRepeatListener: ((View) -> Unit)? = null
+     var onGestureListener: OnGestureListener? = null
++    var onLongPressMotionListener: ((MotionEvent) -> Unit)? = null
+ 
+     var soundEffect: InputFeedbacks.SoundEffect = InputFeedbacks.SoundEffect.Standard
+ 
+@@ -139,6 +140,9 @@ open class CustomGestureView(ctx: Context) : FrameLayout(ctx) {
+ 
+     @SuppressLint("ClickableViewAccessibility")
+     override fun onTouchEvent(event: MotionEvent): Boolean {
++        if (longPressTriggered && event.actionMasked in listOf(
++                MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL
++            )) onLongPressMotionListener?.invoke(event)
+         val x = event.x
+         val y = event.y
+         when (event.actionMasked) {
+@@ -256,6 +260,7 @@ open class CustomGestureView(ctx: Context) : FrameLayout(ctx) {
+         val consumed = onGestureListener?.onGesture(this, event) ?: return
+         if (consumed && !gestureConsumed) {
+             gestureConsumed = true
++            if (onLongPressMotionListener != null) longPressJob?.cancel()
+         }
+     }
+ 
+diff --git a/app/src/main/java/org/fcitx/fcitx5/android/input/keyboard/SpaceLongPressBehavior.kt b/app/src/main/java/org/fcitx/fcitx5/android/input/keyboard/SpaceLongPressBehavior.kt
+index adea1fce63c0172442718c71fda5a63e63b2c702..4c58200e3d31da28ffa123a05d061df50829b8e8 100644
+--- a/app/src/main/java/org/fcitx/fcitx5/android/input/keyboard/SpaceLongPressBehavior.kt
++++ b/app/src/main/java/org/fcitx/fcitx5/android/input/keyboard/SpaceLongPressBehavior.kt
+@@ -8,6 +8,7 @@ import org.fcitx.fcitx5.android.R
+ import org.fcitx.fcitx5.android.data.prefs.ManagedPreferenceEnum
+ 
+ enum class SpaceLongPressBehavior(override val stringRes: Int) : ManagedPreferenceEnum {
++    Voice(R.string.space_behavior_voice),
+     None(R.string.space_behavior_none),
+     Enumerate(R.string.space_behavior_enumerate),
+     ToggleActivate(R.string.space_behavior_activate),
+diff --git a/app/src/main/java/org/fcitx/fcitx5/android/input/keyboard/TextKeyboard.kt b/app/src/main/java/org/fcitx/fcitx5/android/input/keyboard/TextKeyboard.kt
+index 368cf6cdacf5f45f4181973b903de61024c8f73f..cdfc317a54757ec38a6b6b8dc4f457bb0c5e5d35 100644
+--- a/app/src/main/java/org/fcitx/fcitx5/android/input/keyboard/TextKeyboard.kt
++++ b/app/src/main/java/org/fcitx/fcitx5/android/input/keyboard/TextKeyboard.kt
+@@ -114,6 +114,7 @@ class TextKeyboard(
+     private fun transformPunctuation(p: String) = punctuationMapping.getOrDefault(p, p)
+ 
+     override fun onAction(action: KeyAction, source: KeyActionListener.Source) {
++        if (action !is KeyAction.SpaceLongPressAction) voiceController?.cancel()
+         var transformed = action
+         when (action) {
+             is KeyAction.FcitxKeyAction -> when (source) {
+diff --git a/app/src/main/java/org/fcitx/fcitx5/android/input/voice/CrossImeVoiceController.kt b/app/src/main/java/org/fcitx/fcitx5/android/input/voice/CrossImeVoiceController.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..17d634c070d012b47280e1086c1c5f0d81f16d8e
+--- /dev/null
++++ b/app/src/main/java/org/fcitx/fcitx5/android/input/voice/CrossImeVoiceController.kt
+@@ -0,0 +1,293 @@
++package org.fcitx.fcitx5.android.input.voice
++
++import android.Manifest
++import android.annotation.SuppressLint
++import android.content.ComponentName
++import android.content.Context
++import android.content.Intent
++import android.content.ServiceConnection
++import android.content.pm.PackageManager
++import android.media.AudioFormat
++import android.media.AudioRecord
++import android.media.MediaRecorder
++import android.os.Bundle
++import android.os.Handler
++import android.os.IBinder
++import android.os.Looper
++import android.os.Message
++import android.os.Messenger
++import android.os.RemoteException
++import android.os.SystemClock
++import android.text.InputType
++import android.view.HapticFeedbackConstants
++import android.view.View
++import android.view.inputmethod.EditorInfo
++import android.view.inputmethod.InputConnection
++import android.widget.Toast
++import org.fcitx.fcitx5.android.input.FcitxInputMethodService
++import org.mechdancer.dependency.UniqueComponent
++import java.util.ArrayDeque
++import kotlin.concurrent.thread
++
++class CrossImeVoiceController(private val service: FcitxInputMethodService) :
++    UniqueComponent<CrossImeVoiceController>() {
++    private companion object {
++        const val PACKAGE = "com.crossime.companion"
++        const val START = 1
++        const val AUDIO = 2
++        const val FINISH = 3
++        const val CANCEL = 4
++        const val PREVIEW = 10
++        const val REFINING = 11
++        const val DONE = 12
++        const val ERROR = 13
++        const val RATE = 16000
++        const val LIMIT = RATE * 90
++        const val LISTENING_FRAMES = "·•"
++        const val REFINING_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
++    }
++
++    private val main = Handler(Looper.getMainLooper())
++    private val replies = Messenger(Handler(Looper.getMainLooper()) { message ->
++        val session = current
++        if (session != null && message.data.getLong("session") == session.id) {
++            receive(session, message.what, message.data)
++        }
++        true
++    })
++    private var current: Session? = null
++    val active get() = current != null
++
++    private inner class Session(
++        val editor: InputConnection, val before: String, val selected: String, val start: Int
++    ) : ServiceConnection {
++        val id = SystemClock.elapsedRealtimeNanos()
++        val rewrite = selected.isNotEmpty()
++        var bound = false
++        var remote: Messenger? = null
++        val pending = ArrayDeque<Message>()
++        var draft = ""
++        var composing = ""
++        var cancelArmed = false
++        var frame = 0
++        @Volatile var stopped = false
++        @Volatile var cancelled = false
++        @Volatile var recorder: AudioRecord? = null
++        val timeout = Runnable { if (current === this) cancel("语音服务响应超时") }
++        val tick = object : Runnable {
++            override fun run() {
++                if (current !== this@Session || rewrite) return
++                render(this@Session)
++                if (current !== this@Session) return
++                frame++
++                main.postDelayed(this, if (stopped) 120L else 450L)
++            }
++        }
++        fun send(what: Int, data: Bundle = Bundle()) {
++            if (current !== this) return
++            data.putLong("session", id)
++            val message = Message.obtain(null, what).also { it.data = data; it.replyTo = replies }
++            val endpoint = remote
++            if (endpoint == null) pending.add(message) else deliver(endpoint, message)
++        }
++        fun deliver(endpoint: Messenger, message: Message) {
++            try { endpoint.send(message) } catch (_: RemoteException) {
++                remote = null
++                cancel("语音服务连接中断")
++            }
++        }
++        override fun onServiceConnected(name: ComponentName, binder: IBinder) {
++            if (current !== this) return
++            val endpoint = Messenger(binder)
++            remote = endpoint
++            main.removeCallbacks(timeout)
++            main.postDelayed(timeout, if (stopped) 95000L else 185000L)
++            while (pending.isNotEmpty() && current === this) deliver(endpoint, pending.removeFirst())
++        }
++        override fun onServiceDisconnected(name: ComponentName) {
++            remote = null
++            if (current === this) cancel("语音服务已断开")
++        }
++        override fun onBindingDied(name: ComponentName) = onServiceDisconnected(name)
++        override fun onNullBinding(name: ComponentName) = onServiceDisconnected(name)
++        fun stop() {
++            stopped = true
++            try { recorder?.stop() } catch (_: IllegalStateException) { }
++        }
++    }
++
++    private fun notice(text: String) { Toast.makeText(service, text, Toast.LENGTH_SHORT).show() }
++    private fun sensitive(info: EditorInfo?): Boolean {
++        if (info == null || info.inputType == InputType.TYPE_NULL ||
++            info.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING != 0) return true
++        val variation = info.inputType and InputType.TYPE_MASK_VARIATION
++        return when (info.inputType and InputType.TYPE_MASK_CLASS) {
++            InputType.TYPE_CLASS_NUMBER -> variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
++            InputType.TYPE_CLASS_TEXT -> variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
++                variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD || variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
++            else -> false
++        }
++    }
++    fun onSpaceLongPressStart() {
++        cancel()
++        val info = service.currentInputEditorInfo ?: return
++        if (sensitive(info)) return notice("此输入框已禁用语音")
++        if (service.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
++            notice("请允许小企鹅使用麦克风")
++            service.startActivity(Intent(service, VoicePermissionActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
++            return
++        }
++        val editor = service.currentInputConnection ?: return
++        val pm = service.packageManager
++        if (pm.checkSignatures(service.packageName, PACKAGE) != PackageManager.SIGNATURE_MATCH) {
++            return notice("请安装配套的跨端输入伴侣")
++        }
++        service.prepareVoiceInput()
++        val selected = editor.getSelectedText(0)?.toString().orEmpty()
++        val cursor = service.currentInputSelection
++        if (selected.length > 10000 || (selected.isNotEmpty() && selected.isBlank())) return notice("请调整选区后重试")
++        val before = editor.getTextBeforeCursor(300, 0)?.toString().orEmpty().takeLast(300)
++        val s = Session(editor, before, selected, cursor.start)
++        current = s
++        val intent = Intent().setClassName(PACKAGE, "$PACKAGE.VoiceEngineService")
++        s.bound = try { service.bindService(intent, s, Context.BIND_AUTO_CREATE or Context.BIND_IMPORTANT) }
++        catch (_: SecurityException) { false }
++        if (!s.bound) return cancel("请先更新跨端输入伴侣到 0.3.0 或更高版本")
++        main.postDelayed(s.timeout, 7000L)
++        s.send(START, Bundle().apply {
++            putString("app", info.packageName.orEmpty())
++            putString("before", before)
++            putString("selected", selected)
++            putString("mode", if (s.rewrite) "rewrite" else "dictation")
++        })
++        if (s.rewrite) notice("请说出修改要求，松手改写") else s.tick.run()
++        if (current === s) thread(name = "SpaceVoiceCapture") { capture(s) }
++    }
++
++    @SuppressLint("MissingPermission")
++    private fun capture(s: Session) {
++        if (s.cancelled) return
++        var recorder: AudioRecord? = null
++        var count = 0
++        try {
++            val minimum = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
++            check(minimum > 0)
++            recorder = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, RATE,
++                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minimum * 2, 12800))
++            s.recorder = recorder
++            if (!s.stopped) recorder.startRecording()
++            val buffer = ShortArray(3200)
++            while (!s.stopped && count < LIMIT) {
++                val n = recorder.read(buffer, 0, minOf(buffer.size, LIMIT - count))
++                if (s.stopped && n <= 0) break
++                check(n > 0)
++                count += n
++                val pcm = buffer.copyOf(n)
++                main.post { if (current === s) s.send(AUDIO, Bundle().apply { putShortArray("pcm", pcm) }) }
++            }
++        } catch (_: RuntimeException) {
++            if (!s.stopped) {
++                main.post { if (current === s) cancel("无法录音，请检查麦克风权限或占用") }
++                return
++            }
++        } finally {
++            s.recorder = null
++            recorder?.release()
++        }
++        // Keep FINISH behind the last PCM block even when release interrupts read().
++        main.post {
++            if (current === s) {
++                if (!s.stopped) onSpaceLongPressRelease(false)
++                if (current === s) s.send(FINISH)
++            }
++        }
++    }
++    fun onSpaceLongPressMove(y: Float, view: View) {
++        val s = current ?: return
++        if (s.stopped) return
++        val armed = y < -48f * view.resources.displayMetrics.density
++        if (s.cancelArmed == armed) return
++        s.cancelArmed = armed
++        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
++        notice(if (armed) "松手取消" else "继续说话")
++        if (!s.rewrite) render(s)
++    }
++    fun onSpaceLongPressRelease(forceCancel: Boolean) {
++        val s = current ?: return
++        if (forceCancel || s.cancelArmed) return cancel()
++        if (s.stopped) return
++        s.stop()
++        main.removeCallbacks(s.tick)
++        if (s.remote != null) {
++            main.removeCallbacks(s.timeout)
++            main.postDelayed(s.timeout, 95000L)
++        }
++        s.frame = 0
++        if (s.rewrite) notice("正在改写…") else s.tick.run()
++    }
++    private fun sameEditor(s: Session) = s.editor === service.currentInputConnection && !sensitive(service.currentInputEditorInfo)
++    private fun matches(s: Session): Boolean {
++        if (!sameEditor(s) || s.editor.getSelectedText(0)?.toString().orEmpty() != s.selected) return false
++        val expected = s.before + s.composing
++        return expected.isEmpty() || s.editor.getTextBeforeCursor(expected.length, 0)?.toString() == expected
++    }
++    private fun render(s: Session) {
++        if (s.rewrite || current !== s) return
++        if (!matches(s)) return cancel("输入位置已变化")
++        val frames = if (s.stopped) REFINING_FRAMES else LISTENING_FRAMES
++        val text = s.draft + if (s.cancelArmed) '✕' else frames[s.frame % frames.length]
++        if (text == s.composing) return
++        if (s.start >= 0) service.predictVoiceCursor(s.start + text.length)
++        if (s.editor.setComposingText(text, 1)) s.composing = text else cancel("此输入框不支持语音预览")
++    }
++    private fun receive(s: Session, what: Int, data: Bundle) {
++        val text = data.getString("text").orEmpty()
++        val notice = data.getString("notice").orEmpty()
++        when (what) {
++            PREVIEW, REFINING -> {
++                if (text.isNotEmpty()) s.draft = text
++                if (what == REFINING && !s.stopped) onSpaceLongPressRelease(false)
++                render(s)
++            }
++            ERROR -> cancel(notice)
++            DONE -> {
++                if (text.isBlank() || data.getBoolean("rewrite_failed")) return cancel(notice)
++                if (!s.stopped || !matches(s)) return cancel("输入位置已变化，未写入")
++                if (s.start >= 0) service.predictVoiceCursor(s.start + text.length)
++                if (!s.editor.commitText(text, 1)) return cancel("此输入框无法写入")
++                s.composing = ""
++                close(s)
++            }
++        }
++    }
++    fun cancel(message: String = "") {
++        val s = current ?: return
++        s.cancelled = true
++        s.stop()
++        val endpoint = s.remote
++        s.remote = null
++        if (endpoint != null) {
++            val cancel = Message.obtain(null, CANCEL)
++            cancel.replyTo = replies
++            cancel.data.putLong("session", s.id)
++            try { endpoint.send(cancel) } catch (_: RemoteException) { }
++        }
++        if (s.composing.isNotEmpty() && sameEditor(s)) {
++            if (matches(s)) {
++                service.predictVoiceCursor(s.start)
++                s.editor.setComposingText("", 1)
++                s.editor.finishComposingText()
++            }
++        }
++        close(s)
++        if (message.isNotEmpty()) notice(message)
++    }
++    private fun close(s: Session) {
++        if (current !== s) return
++        current = null
++        main.removeCallbacks(s.tick)
++        main.removeCallbacks(s.timeout)
++        s.pending.clear()
++        if (s.bound) service.unbindService(s)
++    }
++}
+diff --git a/app/src/main/java/org/fcitx/fcitx5/android/input/voice/VoicePermissionActivity.kt b/app/src/main/java/org/fcitx/fcitx5/android/input/voice/VoicePermissionActivity.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..5edf99f74e69ca15cb83f110b664d0a8eec88db5
+--- /dev/null
++++ b/app/src/main/java/org/fcitx/fcitx5/android/input/voice/VoicePermissionActivity.kt
+@@ -0,0 +1,22 @@
++package org.fcitx.fcitx5.android.input.voice
++
++import android.Manifest
++import android.app.Activity
++import android.content.pm.PackageManager
++import android.os.Bundle
++
++class VoicePermissionActivity : Activity() {
++    override fun onCreate(state: Bundle?) {
++        super.onCreate(state)
++        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
++            finish()
++        } else if (state == null) {
++            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
++        }
++    }
++
++    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
++        super.onRequestPermissionsResult(code, permissions, results)
++        finish()
++    }
++}
+diff --git a/app/src/main/res/values-zh-rCN/strings.xml b/app/src/main/res/values-zh-rCN/strings.xml
+index 40ef2c9f40f3ba075ec7d42944eb23f7d06c1000..34120e6c8d1f53cd9bc9175aba01864c67b56aa4 100644
+--- a/app/src/main/res/values-zh-rCN/strings.xml
++++ b/app/src/main/res/values-zh-rCN/strings.xml
+@@ -198,6 +198,7 @@
+     <string name="notification_permission_title">没有通知权限</string>
+     <string name="toolbar_num_row_on_password">输入密码时在工具栏上显示数字行</string>
+     <string name="space_long_press_behavior">空格键长按行为</string>
++    <string name="space_behavior_voice">语音输入（长按说话）</string>
+     <string name="space_behavior_none">无</string>
+     <string name="space_behavior_enumerate">轮换输入法</string>
+     <string name="space_behavior_activate">在当前输入法和第一个输入法之间切换</string>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index fe1fd3a0df2b6ba62db5e2d8ed4509b627ac0201..9318f7238b27c4efa60b826a6e19de4f2fa81f30 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -198,6 +198,7 @@
+     <string name="notification_permission_title">No Notification Permission</string>
+     <string name="toolbar_num_row_on_password">Show number row on toolbar when inputting password</string>
+     <string name="space_long_press_behavior">Space key long press behavior</string>
++    <string name="space_behavior_voice">Voice input (hold to talk)</string>
+     <string name="space_behavior_none">None</string>
+     <string name="space_behavior_enumerate">Enumerate input methods</string>
+     <string name="space_behavior_activate">Toggle input method activate state</string>
+diff --git a/build-logic/convention/src/main/kotlin/Versions.kt b/build-logic/convention/src/main/kotlin/Versions.kt
+index 51ae91d388ff8ba9ce17e3849751e2430deddb44..d3169cbefc4fc6607504b9bc473f0b76a7fc5612 100644
+--- a/build-logic/convention/src/main/kotlin/Versions.kt
++++ b/build-logic/convention/src/main/kotlin/Versions.kt
+@@ -17,7 +17,7 @@ object Versions {
+     const val defaultBuildTools = "36.1.0"
+ 
+     // NOTE: increase this value to bump version code
+-    const val baseVersionCode = 11
++    const val baseVersionCode = 12
+     const val baseVersionName = "0.1.3"
+ 
+     val supportedABIs = setOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64")

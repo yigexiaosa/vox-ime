@@ -1,0 +1,91 @@
+diff --git a/WeaselTSF/Composition.cpp b/WeaselTSF/Composition.cpp
+index 5f4bfdb..14d8872 100644
+--- a/WeaselTSF/Composition.cpp
++++ b/WeaselTSF/Composition.cpp
+@@ -402,6 +402,8 @@ void WeaselTSF::_UpdateComposition(com_ptr<ITfContext> pContext) {
+ /* Composition State */
+ STDMETHODIMP WeaselTSF::OnCompositionTerminated(TfEditCookie ecWrite,
+                                                 ITfComposition* pComposition) {
++  if (_voiceBridge.OnCompositionTerminated(pComposition))
++    return S_OK;
+   // NOTE:
+   // This will be called when an edit session ended up with an empty composition
+   // string, Even if it is closed normally. Silly M$.
+diff --git a/WeaselTSF/WeaselTSF.cpp b/WeaselTSF/WeaselTSF.cpp
+index 51a9688..7e6b15e 100644
+--- a/WeaselTSF/WeaselTSF.cpp
++++ b/WeaselTSF/WeaselTSF.cpp
+@@ -97,6 +97,7 @@ STDMETHODIMP WeaselTSF::Activate(ITfThreadMgr* pThreadMgr,
+ }
+ 
+ STDMETHODIMP WeaselTSF::Deactivate() {
++  _voiceBridge.Uninit();
+   m_client.EndSession();
+ 
+   _InitTextEditSink(com_ptr<ITfDocumentMgr>());
+@@ -163,6 +164,8 @@ STDMETHODIMP WeaselTSF::ActivateEx(ITfThreadMgr* pThreadMgr,
+     goto ExitError;
+ 
+   _EnsureServerConnected();
++  if (!(dwFlags & TF_TMF_SECUREMODE))
++    _voiceBridge.Init(this);
+ 
+   return S_OK;
+ 
+@@ -186,6 +189,7 @@ STDMETHODIMP WeaselTSF::OnSetThreadFocus() {
+   return S_OK;
+ }
+ STDMETHODIMP WeaselTSF::OnKillThreadFocus() {
++  _voiceBridge.Cancel();
+   _AbortComposition();
+   return S_OK;
+ }
+diff --git a/WeaselTSF/WeaselTSF.h b/WeaselTSF/WeaselTSF.h
+index 69cb578..585c609 100644
+--- a/WeaselTSF/WeaselTSF.h
++++ b/WeaselTSF/WeaselTSF.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "Globals.h"
++#include "VoiceBridge.h"
+ #include <WeaselIPC.h>
+ #include <WeaselIPCData.h>
+ 
+@@ -151,6 +152,7 @@ class WeaselTSF : public ITfTextInputProcessorEx,
+                                         ITfRange* pRangeComposition);
+   BOOL _InitDisplayAttributeGuidAtom();
+ 
++  TfClientId _GetClientId() const { return _tfClientId; }
+   com_ptr<ITfThreadMgr> _GetThreadMgr() { return _pThreadMgr; }
+   void HandleUICallback(size_t* const sel,
+                         size_t* const hov,
+@@ -158,6 +160,8 @@ class WeaselTSF : public ITfTextInputProcessorEx,
+                         bool* const scroll_next);
+ 
+  private:
++  VoiceBridge _voiceBridge;
++
+   /* ui callback functions private */
+   void _SelectCandidateOnCurrentPage(const size_t index);
+   void _HandleMouseHoverEvent(const size_t index);
+diff --git a/WeaselTSF/WeaselTSF.vcxproj b/WeaselTSF/WeaselTSF.vcxproj
+index 3ed8045..ff7b6e1 100644
+--- a/WeaselTSF/WeaselTSF.vcxproj
++++ b/WeaselTSF/WeaselTSF.vcxproj
+@@ -476,6 +476,7 @@
+     </ClCompile>
+     <ClCompile Include="TextEditSink.cpp" />
+     <ClCompile Include="ThreadMgrEventSink.cpp" />
++    <ClCompile Include="VoiceBridge.cpp" />
+     <ClCompile Include="WeaselTSF.cpp" />
+   </ItemGroup>
+   <ItemGroup>
+@@ -491,6 +492,7 @@
+     <ClInclude Include="resource.h" />
+     <ClInclude Include="stdafx.h" />
+     <ClInclude Include="targetver.h" />
++    <ClInclude Include="VoiceBridge.h" />
+     <ClInclude Include="WeaselTSF.h" />
+   </ItemGroup>
+   <ItemGroup>

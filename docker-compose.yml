@@ -1,0 +1,15 @@
+services:
+  hub:
+    build: ./hub
+    env_file:
+      - ./hub/.env
+    environment:
+      HUB_HOST: 0.0.0.0
+      WEBDAV_HOST: 0.0.0.0
+      DATA_DIR: /app/data
+    ports:
+      - "127.0.0.1:8765:8765"
+      - "127.0.0.1:8767:8767"
+    volumes:
+      - ./hub/data:/app/data
+    restart: unless-stopped

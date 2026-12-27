@@ -1,0 +1,4 @@
+patch:
+  style/horizontal: true
+  style/font_face: "Microsoft YaHei"
+  style/font_point: 14
