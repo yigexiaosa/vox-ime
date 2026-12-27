@@ -1,10 +1,10 @@
 import logging
 import os
 import sys
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from logging.handlers import RotatingFileHandler
-from queue import Queue
-from threading import Event, Lock
+from queue import Empty, Queue
+from threading import Event, Lock, Thread
 from time import monotonic
 
 import pywintypes
@@ -230,7 +230,7 @@ class Controller(QObject):
         route = self._voice_route()
         direct = self._direct_client()
         if self._uses_hub():
-            result = (self.hub.finalize(raw, '', context, audio=audio) if audio
+            result = (self.hub.finalize(raw or draft, '', context, audio=audio) if audio
                       else self.hub.finalize(draft, raw, context))
             if (route == 'hub' or result.get('llm_status') != 'offline'
                     or not direct or not direct.configured):
@@ -405,16 +405,28 @@ class Controller(QObject):
                 return
             notify('context', context)
             ocr_future = self.pool.submit(scan_screen) if self.settings.screen_ocr_enabled else None
-            session = LiveAsrSession(self.offline.transcribe, initial_floor_db=floor_db)
+            session = LiveAsrSession(self.offline.transcribe, periodic_sec=0.6, initial_floor_db=floor_db)
             draft = ''
             while not cancelled.is_set():
-                chunk = queue.get()
-                if chunk is None:
+                batch = [queue.get()]
+                while batch[-1] is not None:
+                    try:
+                        batch.append(queue.get_nowait())
+                    except Empty:
+                        break
+                # 积压的音频只需在最新位置预览一次，松手后直接识别完整尾段。
+                for part in batch[:-1]:
+                    if session.total_samples + len(part) > 120 * 16000:
+                        notify('error', '单次听写限时两分钟，请分段录入')
+                        return
+                    session.append(part)
+                latest = batch[-1]
+                if latest is None:
                     break
-                if session.total_samples + len(chunk) > 120 * 16000:
+                if session.total_samples + len(latest) > 120 * 16000:
                     notify('error', '单次听写限时两分钟，请分段录入')
                     return
-                text = session.feed(chunk)
+                text = session.feed(latest)
                 if text and text != draft:
                     draft = text
                     notify('preview', text)
@@ -426,15 +438,44 @@ class Controller(QObject):
             if not session.detector.speech_started:
                 notify('error', '未检测到说话')
                 return
-            raw = session.finalize() or draft
-            if raw:
-                notify('preview', raw)
-            if cancelled.is_set():
-                return
+            finished = Event()
+            preview_lock = Lock()
+
+            def start_local_finalize():
+                future = Future()
+
+                def complete_tail():
+                    text = draft
+                    try:
+                        if not cancelled.is_set():
+                            text = session.finalize() or draft
+                        with preview_lock:
+                            if text and text != draft and not finished.is_set():
+                                notify('preview', text)
+                    except Exception:
+                        logging.exception('Local preview failed')
+                    finally:
+                        future.set_result(text)
+
+                Thread(target=complete_tail, name='LocalFinalizePreview', daemon=True).start()
+                return future
+
             direct = self._direct_client()
             send_audio = self.settings.cloud_asr_finalize and (self._uses_hub() or (
                 self._voice_route() != 'local' and direct and direct.asr_configured))
-            audio = encode_audio(session.recorded_audio()) if send_audio else None
+            if send_audio:
+                recorded = session.recorded_audio()
+                local_future = start_local_finalize()
+                audio = encode_audio(recorded)
+                raw = draft
+            else:
+                local_future = None
+                audio = None
+                raw = session.finalize() or draft
+                if raw and raw != draft:
+                    notify('preview', raw)
+            if cancelled.is_set():
+                return
             if not raw and not audio:
                 notify('error', '没听清，请再说一次')
                 return
@@ -455,11 +496,28 @@ class Controller(QObject):
             if cancelled.is_set():
                 return
             start = monotonic()
-            result = self._finalize_voice(draft, raw, payload, audio)
+            result = self._finalize_voice(draft, '' if audio else raw, payload, audio)
+            rewrite_failed = has_selection(context) and result.get('llm_status') == 'fallback'
+            if local_future is not None and (
+                    (not result.get('text') and not rewrite_failed)
+                    or result.get('asr_source') in ('local_offline', 'draft_fallback')
+                    or result.get('llm_status') == 'offline'):
+                raw = local_future.result() or draft
+                if cancelled.is_set():
+                    return
+                if raw != draft:
+                    if result.get('route_used') == 'local' or (
+                            result.get('llm_status') == 'offline' and result.get('route_used') != 'direct'):
+                        result = {**result, 'text': raw, 'asr_text': raw}
+                    elif raw:
+                        result = self._finalize_voice(draft, raw, payload, None)
+            with preview_lock:
+                finished.set()
             if not result.get('text') and not (has_selection(context) and result.get('llm_status') == 'fallback'):
                 notify('error', '没听清，请再说一次')
                 return
-            undo_raw = result.get('asr_text') or raw
+            undo_raw = result.get('asr_text') or (
+                local_future.result() if local_future is not None and local_future.done() else raw)
             if self.debug and not cancelled.is_set():
                 mode = ('原生' if context.native_bridge else '') + ('改写' if has_selection(context) else '听写')
                 floor = f'{floor_db:.0f}dB' if floor_db is not None else '未知'

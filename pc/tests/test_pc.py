@@ -144,6 +144,19 @@ def test_short_voice_above_room_noise_is_kept():
     transcribe.assert_called_once()
 
 
+@pytest.mark.parametrize('tail_level,expected', [(0.04, '下午五点'), (10 ** (-42 / 20), '下午')])
+def test_finalize_transcribes_soft_trailing_speech_after_loud_body(tail_level, expected):
+    transcribe = Mock(side_effect=['下午', '下午五点'])
+    session = LiveAsrSession(transcribe, initial_floor_db=-42.0)
+    assert session.feed(np.full(56000, 0.15, dtype=np.float32)) == '下午'
+    for _ in range(5):
+        assert session.feed(np.full(1280, tail_level, dtype=np.float32)) is None
+    transcribe.assert_called_once()
+    assert session.finalize() == expected
+    assert session.finalize() == expected
+    assert transcribe.call_count == (2 if expected == '下午五点' else 1)
+
+
 def test_silent_tail_after_commit_skips_asr():
     transcribe = Mock(side_effect=['前段', '误识别'])
     session = LiveAsrSession(transcribe, commit_force_sec=0.8)

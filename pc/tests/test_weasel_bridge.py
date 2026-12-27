@@ -16,7 +16,7 @@ import pytest
 import win32clipboard
 import win32con
 import win32gui
-from PySide6.QtCore import QObject, QSettings, QTimer
+from PySide6.QtCore import QObject, QSettings, Qt, QTimer
 from PySide6.QtWidgets import QApplication
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -663,6 +663,102 @@ def test_silent_recording_skips_local_and_cloud_asr(controller, monkeypatch, amb
     assert events == [('context', EDITOR), ('error', '未检测到说话')]
     controller.offline.transcribe.assert_not_called()
     controller.hub.finalize.assert_not_called()
+
+
+@pytest.fixture
+def released_dictation(controller, monkeypatch):
+    monkeypatch.setattr('voice_pc.main.read_session_context', Mock(return_value=EDITOR))
+    controller.offline = Mock()
+    controller.hub = Mock()
+    controller.settings.screen_ocr_enabled = False
+    controller.settings.voice_route = 'hub'
+    controller.queue.put(np.full(16000, 0.1, dtype=np.float32))
+    controller.handle('stop')
+    events = []
+    previewed = Event()
+
+    def record(number, kind, payload):
+        events.append((kind, payload))
+        if kind == 'preview':
+            previewed.set()
+
+    # 测试线程在模拟网络等待期间不运行 Qt 事件循环，只在发射线程记录事件。
+    controller.event.connect(record, Qt.DirectConnection)
+    return events, previewed
+
+
+def test_parallel_local_preview_updates_while_cloud_refines(controller, released_dictation):
+    events, previewed = released_dictation
+    cloud_started = Event()
+
+    def transcribe(samples):
+        assert cloud_started.wait(3)
+        return '本机补全'
+
+    def refine(draft, asr, context, audio):
+        assert audio and not previewed.is_set()
+        cloud_started.set()
+        assert previewed.wait(3)
+        return dict(text='云端定稿', asr_text='云端原稿', asr_source='dashscope', llm_status='ok')
+
+    controller.offline.transcribe.side_effect = transcribe
+    controller.hub.finalize.side_effect = refine
+    controller.recognize(3, controller.queue, controller.cancelled, EDITOR, -41.0)
+    assert [kind for kind, _ in events] == ['context', 'preview', 'done']
+    assert events[1][1] == '本机补全'
+    assert events[-1][1][2]['text'] == '云端定稿'
+    controller.offline.transcribe.assert_called_once()
+    controller.hub.finalize.assert_called_once()
+
+
+def test_parallel_local_fallback_uses_complete_transcript(controller, released_dictation):
+    events, _ = released_dictation
+    offline = Event()
+
+    def transcribe(samples):
+        assert offline.wait(3)
+        return '完整本机稿'
+
+    def network_failure(*args, **kwargs):
+        offline.set()
+        return dict(text='', asr_text='', asr_source='local_offline', llm_status='offline')
+
+    controller.hub.finalize.side_effect = network_failure
+    controller.offline.transcribe.side_effect = transcribe
+    controller.recognize(3, controller.queue, controller.cancelled, EDITOR, -41.0)
+    assert [kind for kind, _ in events] == ['context', 'preview', 'done']
+    for kind, payload in events:
+        controller.update(3, kind, payload)
+    controller.injector.commit.assert_called_once_with(EDITOR, '完整本机稿', '完整本机稿', native_preedit_used=True)
+    controller.hub.finalize.assert_called_once()
+
+
+def test_late_local_preview_suppressed_after_cloud_done(controller, released_dictation, monkeypatch):
+    events, previewed = released_dictation
+    release_local = Event()
+    workers = []
+
+    def capture_worker(**kwargs):
+        worker = Thread(**kwargs)
+        workers.append(worker)
+        return worker
+
+    def transcribe(samples):
+        assert release_local.wait(3)
+        return '迟到的草稿'
+
+    monkeypatch.setattr('voice_pc.main.Thread', capture_worker)
+    controller.offline.transcribe.side_effect = transcribe
+    controller.hub.finalize.return_value = dict(text='定稿', asr_text='原稿', asr_source='dashscope', llm_status='ok')
+    try:
+        controller.recognize(3, controller.queue, controller.cancelled, EDITOR, -41.0)
+        assert events[-1][0] == 'done' and workers[0].is_alive()
+    finally:
+        release_local.set()
+        for worker in workers:
+            worker.join(3)
+    assert not workers[0].is_alive() and not previewed.is_set()
+    assert [kind for kind, _ in events] == ['context', 'done']
 
 
 @pytest.mark.parametrize('debug,reason', [(True, 'ok'), (True, '超时'), (True, '黑屏'), (False, 'ok')])
