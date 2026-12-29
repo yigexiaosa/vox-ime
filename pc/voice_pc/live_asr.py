@@ -1,5 +1,6 @@
 from collections import deque
 from collections.abc import Callable
+from threading import Lock
 
 import numpy as np
 
@@ -103,54 +104,91 @@ class LiveAsrSession:
         self._tail_text = ''
         self._last_rec = 0
         self._preview = ''
+        self._state_lock = Lock()
+        self._decode_lock = Lock()
 
-    def _recognize_tail(self, *, final=False):
-        activity_since = self.detector.has_tail_activity_since if final else self.detector.spoke_since
-        has_speech_in_tail = (self.detector.speech_started if final and not self.committed_samples
-                              else activity_since(self.committed_samples))
-        partial_frame = self.total_samples % FRAME != 0 and self.total_samples != self._last_rec
-        needs_decode = not self._tail_text or activity_since(self._last_rec) or partial_frame
-        if self._chunks and has_speech_in_tail and needs_decode:
-            self._tail_text = self.transcribe(np.concatenate(self._chunks)).strip()
-            self._last_rec = self.total_samples
-        return join_segments([*self.committed_texts, self._tail_text])
+    def _should_commit_locked(self) -> bool:
+        tail = self.total_samples - self.committed_samples
+        return (tail >= RATE * self.commit_force_sec or
+                (tail >= RATE * self.commit_min_sec and self.detector.silence >= self.commit_pause_sec))
 
-    def append(self, chunk: np.ndarray) -> None:
-        if len(chunk) == 0:
-            return
-        self._recorded.append(chunk)
-        self._chunks.append(chunk)
-        self.total_samples += len(chunk)
-        self.detector.feed(chunk)
-
-    def feed(self, chunk: np.ndarray) -> str | None:
-        if len(chunk) == 0:
-            return None
-        self.append(chunk)
+    def _should_preview_locked(self) -> bool:
         tail = self.total_samples - self.committed_samples
         elapsed = self.total_samples - self._last_rec
-        silence = self.detector.silence
-        commit = (tail >= RATE * self.commit_force_sec or
-                  (tail >= RATE * self.commit_min_sec and silence >= self.commit_pause_sec))
-        paused = tail >= 8000 and silence >= self.pause_sec and elapsed >= 3200
+        paused = tail >= 8000 and self.detector.silence >= self.pause_sec and elapsed >= 3200
         periodic = elapsed >= self.periodic_sec * RATE and tail >= 8000
-        if not commit and not (self.detector.spoke_since(self._last_rec) and (paused or periodic)):
-            return None
-        preview = self._recognize_tail()
-        if commit:
-            if self._tail_text:
-                self.committed_texts.append(self._tail_text)
-            self._chunks.clear()
-            self._tail_text = ''
-            self.committed_samples = self._last_rec = self.total_samples
-        if preview != self._preview and has_speech(preview):
-            self._preview = preview
-            return preview
-        return None
+        return self._should_commit_locked() or (self.detector.spoke_since(self._last_rec) and (paused or periodic))
+
+    def append(self, chunk: np.ndarray) -> bool:
+        if len(chunk) == 0:
+            return False
+        with self._state_lock:
+            self._recorded.append(chunk)
+            self._chunks.append(chunk)
+            self.total_samples += len(chunk)
+            self.detector.feed(chunk)
+            return self._should_preview_locked()
+
+    def should_preview(self) -> bool:
+        with self._state_lock:
+            return self._should_preview_locked()
+
+    def current_draft(self) -> str:
+        with self._state_lock:
+            return self._preview
+
+    def speech_started(self) -> bool:
+        with self._state_lock:
+            return self.detector.speech_started
 
     def recorded_audio(self) -> np.ndarray:
-        return np.concatenate(self._recorded) if self._recorded else np.empty(0, dtype=np.float32)
+        with self._state_lock:
+            chunks = list(self._recorded)
+        return np.concatenate(chunks) if chunks else np.empty(0, dtype=np.float32)
+
+    def _decode(self, *, final: bool) -> str | None:
+        # 本地预览和收尾共用解码器，推理期间仍允许追加和导出录音。
+        with self._decode_lock:
+            with self._state_lock:
+                if not final and not self._should_preview_locked():
+                    return None
+                end = self.total_samples
+                commit = not final and self._should_commit_locked()
+                chunk_count = len(self._chunks)
+                activity_since = self.detector.has_tail_activity_since if final else self.detector.spoke_since
+                has_speech_in_tail = (self.detector.speech_started if final and not self.committed_samples
+                                      else activity_since(self.committed_samples))
+                partial_frame = end % FRAME != 0 and end != self._last_rec
+                needs_decode = not self._tail_text or activity_since(self._last_rec) or partial_frame
+                audio = np.concatenate(self._chunks) if chunk_count and has_speech_in_tail and needs_decode else None
+
+            if audio is not None:
+                decoded = self.transcribe(audio).strip()
+
+            with self._state_lock:
+                if audio is not None:
+                    self._tail_text = decoded
+                    self._last_rec = end
+                preview = join_segments([*self.committed_texts, self._tail_text])
+                if commit:
+                    if self._tail_text:
+                        self.committed_texts.append(self._tail_text)
+                    # 推理期间新收到的音频属于下一段。
+                    del self._chunks[:chunk_count]
+                    self._tail_text = ''
+                    self.committed_samples = self._last_rec = end
+                if final:
+                    return preview if has_speech(preview) else ''
+                if preview != self._preview and has_speech(preview):
+                    self._preview = preview
+                    return preview
+                return None
+
+    def recognize_latest_preview(self) -> str | None:
+        return self._decode(final=False)
 
     def finalize(self) -> str:
-        text = self._recognize_tail(final=True)
-        return text if has_speech(text) else ''
+        return self._decode(final=True) or ''
+
+    def feed(self, chunk: np.ndarray) -> str | None:
+        return self.recognize_latest_preview() if self.append(chunk) else None

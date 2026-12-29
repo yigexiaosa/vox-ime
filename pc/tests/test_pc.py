@@ -4,7 +4,7 @@ import subprocess
 from dataclasses import replace
 from pathlib import Path
 import sys
-from threading import Event
+from threading import Event, Thread
 from time import perf_counter
 from unittest.mock import Mock
 
@@ -196,6 +196,37 @@ def test_live_asr_incremental_and_commit(offline):
     assert calls == [5 * 1280]
     np.testing.assert_array_equal(session.recorded_audio(), np.concatenate([speech] * 151 + [silence] * 7 + [speech] * 5))
     assert session.finalize() == '前段尾段' and len(calls) == 1
+
+
+def test_live_commit_preserves_audio_appended_during_decode():
+    entered, resume = Event(), Event()
+    decoded = []
+
+    def transcribe(samples):
+        decoded.append(samples)
+        if len(decoded) == 1:
+            entered.set()
+            assert resume.wait(5)
+            return '开头'
+        return '尾音'
+
+    session = LiveAsrSession(transcribe, commit_force_sec=1, initial_floor_db=-41.0)
+    speech = np.full(16000, 0.1, dtype=np.float32)
+    tail = np.full(3200, 0.2, dtype=np.float32)
+    assert session.append(speech)
+    preview = Thread(target=session.recognize_latest_preview)
+    preview.start()
+    try:
+        assert entered.wait(3)
+        session.append(tail)
+        np.testing.assert_array_equal(session.recorded_audio(), np.concatenate((speech, tail)))
+    finally:
+        resume.set()
+        preview.join(3)
+    assert not preview.is_alive()
+    assert session.finalize() == '开头尾音'
+    np.testing.assert_array_equal(decoded[0], speech)
+    np.testing.assert_array_equal(decoded[1], tail)
 
 
 def test_live_pause_and_reuse():
@@ -775,6 +806,25 @@ def test_screen_cuda_fallback_on_worker_error(guarded_ocr, response):
     assert engine.scan(123, 'editor.exe', '编辑器', (5, 5)) == ('CPU', ['CPU'])
     worker.terminate.assert_called_once()
     assert engine._worker is None and engine._idle_timer is None
+
+
+def test_screen_cuda_resident_skips_idle_timer(guarded_ocr):
+    engine, worker, module = guarded_ocr
+    defaults = Settings(_env_file=None)
+    assert defaults.release_debounce_ms == 60
+    assert defaults.screen_ocr_cuda_mem_limit_mb == 1024
+    assert defaults.screen_ocr_idle_unload_sec == 0
+    for text in ('', '识别'):
+        module.write_frame(worker.stdout, {'ok': True, 'pid': 456, 'provider': 'CUDAExecutionProvider',
+                                           'text': text, 'terms': []})
+    worker.stdout.seek(0)
+    engine.warmup()
+    module.subprocess.Popen.assert_called_once()
+    assert engine._worker is worker and engine._idle_timer is None
+    assert engine.scan(123, 'editor.exe', '编辑器', (5, 5)) == ('识别', [])
+    module.subprocess.Popen.assert_called_once()
+    assert engine._worker is worker and engine._idle_timer is None
+    engine._scan_cpu.assert_not_called()
 
 
 @pytest.mark.parametrize('manual_close', [False, True])

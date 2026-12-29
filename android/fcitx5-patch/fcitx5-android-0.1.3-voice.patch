@@ -352,7 +352,7 @@ index 0000000000000000000000000000000000000000..17d634c070d012b47280e1086c1c5f0d
 +        const val RATE = 16000
 +        const val LIMIT = RATE * 90
 +        const val LISTENING_FRAMES = "·•"
-+        const val REFINING_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
++        const val REFINING_FRAMES = "⣷⣯⣟⡿⢿⣻⣽⣾"
 +    }
 +
 +    private val main = Handler(Looper.getMainLooper())
@@ -377,7 +377,7 @@ index 0000000000000000000000000000000000000000..17d634c070d012b47280e1086c1c5f0d
 +        var draft = ""
 +        var composing = ""
 +        var cancelArmed = false
-+        var frame = 0
++        var frame = -1
 +        @Volatile var stopped = false
 +        @Volatile var cancelled = false
 +        @Volatile var recorder: AudioRecord? = null
@@ -385,9 +385,9 @@ index 0000000000000000000000000000000000000000..17d634c070d012b47280e1086c1c5f0d
 +        val tick = object : Runnable {
 +            override fun run() {
 +                if (current !== this@Session || rewrite) return
++                frame++
 +                render(this@Session)
 +                if (current !== this@Session) return
-+                frame++
 +                main.postDelayed(this, if (stopped) 120L else 450L)
 +            }
 +        }
@@ -530,7 +530,7 @@ index 0000000000000000000000000000000000000000..17d634c070d012b47280e1086c1c5f0d
 +            main.removeCallbacks(s.timeout)
 +            main.postDelayed(s.timeout, 95000L)
 +        }
-+        s.frame = 0
++        s.frame = -1
 +        if (s.rewrite) notice("正在改写…") else s.tick.run()
 +    }
 +    private fun sameEditor(s: Session) = s.editor === service.currentInputConnection && !sensitive(service.currentInputEditorInfo)
@@ -543,7 +543,7 @@ index 0000000000000000000000000000000000000000..17d634c070d012b47280e1086c1c5f0d
 +        if (s.rewrite || current !== s) return
 +        if (!matches(s)) return cancel("输入位置已变化")
 +        val frames = if (s.stopped) REFINING_FRAMES else LISTENING_FRAMES
-+        val text = s.draft + if (s.cancelArmed) '✕' else frames[s.frame % frames.length]
++        val text = s.draft + if (s.cancelArmed) '✕' else frames[s.frame.coerceAtLeast(0) % frames.length]
 +        if (text == s.composing) return
 +        if (s.start >= 0) service.predictVoiceCursor(s.start + text.length)
 +        if (s.editor.setComposingText(text, 1)) s.composing = text else cancel("此输入框不支持语音预览")

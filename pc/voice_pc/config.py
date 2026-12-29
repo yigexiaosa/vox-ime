@@ -42,18 +42,18 @@ class Settings(BaseSettings):
     asr_provider: Literal['auto', 'cpu', 'cuda'] = 'cpu'
     hotkey: Literal['right_alt', 'right_ctrl', 'f8', 'caps_lock', 'mouse_x2'] = 'right_alt'
     hotkey_mode: Literal['hold', 'toggle'] = 'hold'
-    release_debounce_ms: int = 150
+    release_debounce_ms: int = 60
     undo_hotkey: str = 'ctrl+alt+z'
     cloud_asr_finalize: bool = True
     screen_ocr_enabled: bool = False
     screen_ocr_max_chars: int = 1200
     screen_ocr_max_side: int = 1300
     screen_ocr_device: Literal['auto', 'cuda', 'cpu'] = 'auto'
-    screen_ocr_cuda_mem_limit_mb: int = 512
+    screen_ocr_cuda_mem_limit_mb: int = 1024
     screen_ocr_cuda_max_vram_percent: float = 70.0
     screen_ocr_cuda_recovery_sec: float = 120.0
     screen_ocr_vram_poll_sec: float = 5.0
-    screen_ocr_idle_unload_sec: int = 120
+    screen_ocr_idle_unload_sec: int = 0
     screen_ocr_max_boxes: int = 32
     screen_ocr_blocked_apps: str = ('KeePass.exe,KeePassXC.exe,1Password.exe,Bitwarden.exe,'
                                     'CredentialUIBroker.exe,LockApp.exe,mstsc.exe')

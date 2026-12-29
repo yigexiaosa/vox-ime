@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QMenu,
 
 from .audio_capture import input_devices
 
-REFINING_FRAMES = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+REFINING_FRAMES = '⣷⣯⣟⡿⢿⣻⣽⣾'
 TRAY_PALETTES = {
     'normal': ('#163932', '#71ebbf'),
     'degraded': ('#473412', '#ffd166'),

@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'pc'))
 from voice_pc import context_reader, injector, weasel_bridge as ipc
 from voice_pc.context_reader import Context, enrich_with_bridge
+from voice_pc.hub_client import encode_audio
 from voice_pc.hud import TrayController
 from voice_pc.main import Controller
 from voice_pc.weasel_bridge import BridgeReply, BridgeTarget, WeaselBridgeClient
@@ -385,7 +386,7 @@ def test_hidden_native_dictation(controller, bridge, monkeypatch):
     controller.update(session, 'preview', '旧预览')
     assert not controller.inline_timer.isActive()
     assert bridge.update_preedit.call_args_list == [
-        call(TARGET, text) for text in ('·', '•', '你好•', '你好·', '你好⠋', '你好⠙', '你好世界⠙')]
+        call(TARGET, text) for text in ('·', '•', '你好•', '你好·', '你好⣷', '你好⣯', '你好世界⣯')]
     controller.injector.commit.assert_called_once_with(EDITOR, '你好世界', '你好，世界！', native_preedit_used=True)
     bridge.cancel.assert_not_called()
     controller.hud.show_at.assert_not_called()
@@ -399,9 +400,9 @@ def test_stop_before_native_context(controller, bridge, hidden):
     controller.handle('stop')
     bridge.update_preedit.assert_not_called()
     controller.update(3, 'context', EDITOR)
-    bridge.update_preedit.assert_called_once_with(TARGET, '⠋')
+    bridge.update_preedit.assert_called_once_with(TARGET, '⣷')
     controller.update(3, 'preview', '补全')
-    bridge.update_preedit.assert_called_with(TARGET, '补全⠋')
+    bridge.update_preedit.assert_called_with(TARGET, '补全⣷')
     assert controller.hud.refining and controller.inline_timer.isActive()
     assert controller.hud.show_at.called is not hidden
 
@@ -456,7 +457,7 @@ def test_spinner_failure_restores_plain_previews(controller, bridge):
     assert controller.hud.refining
     controller.update(3, 'preview', '最新稿')
     assert controller.hud.preview.call_args_list == [call('初稿'), call('最新稿')]
-    bridge.update_preedit.assert_called_with(TARGET, '初稿⠙')
+    bridge.update_preedit.assert_called_with(TARGET, '初稿⣯')
 
 
 @pytest.mark.parametrize('error', ['context_changed', 'no_focus', 'password', 'composition_terminated', 'no_insert'])
@@ -521,7 +522,7 @@ def test_toggle_while_listening(controller, bridge):
     controller.handle('stop')
     controller.set_hide_native_hud(False)
     controller.inline_timer.timeout.emit()
-    bridge.update_preedit.assert_called_with(TARGET, '正文⠙')
+    bridge.update_preedit.assert_called_with(TARGET, '正文⣯')
     assert controller.hud.refining
 
 
@@ -685,6 +686,60 @@ def released_dictation(controller, monkeypatch):
     # 测试线程在模拟网络等待期间不运行 Qt 事件循环，只在发射线程记录事件。
     controller.event.connect(record, Qt.DirectConnection)
     return events, previewed
+
+
+def test_release_does_not_wait_for_inflight_local_preview(controller, monkeypatch):
+    monkeypatch.setattr('voice_pc.main.read_session_context', Mock(return_value=EDITOR))
+    encoder = Mock(wraps=encode_audio)
+    monkeypatch.setattr('voice_pc.main.encode_audio', encoder)
+    controller.settings.screen_ocr_enabled = False
+    controller.settings.cloud_asr_finalize = True
+    controller.settings.voice_route = 'hub'
+    controller.offline = Mock()
+    controller.hub = Mock()
+    preview_entered, release_preview = Event(), Event()
+    workers, events = [], []
+    controller.event.connect(lambda number, kind, payload: events.append(kind), Qt.DirectConnection)
+
+    def capture_worker(**kwargs):
+        worker = Thread(**kwargs)
+        workers.append(worker)
+        return worker
+
+    def transcribe(samples):
+        preview_entered.set()
+        assert release_preview.wait(8)
+        return '迟到的预览'
+
+    def refine(draft, asr, context, audio):
+        assert audio and not release_preview.is_set()
+        return dict(text='云端定稿', asr_text='云端原稿', asr_source='dashscope', llm_status='ok')
+
+    monkeypatch.setattr('voice_pc.main.Thread', capture_worker)
+    controller.offline.transcribe.side_effect = transcribe
+    controller.hub.finalize.side_effect = refine
+    speech = np.full(16000, 0.1, dtype=np.float32)
+    tail = np.full(3200, 0.2, dtype=np.float32)
+    recognition = Thread(target=controller.recognize, args=(3, controller.queue, controller.cancelled, EDITOR, -41.0))
+    recognition.start()
+    try:
+        controller.queue.put(speech)
+        assert preview_entered.wait(3)
+        controller.queue.put(tail)
+        controller.queue.put(None)
+        recognition.join(3)
+        assert not recognition.is_alive() and not release_preview.is_set()
+        assert events == ['context', 'done']
+        controller.hub.finalize.assert_called_once()
+        np.testing.assert_array_equal(encoder.call_args.args[0], np.concatenate((speech, tail)))
+    finally:
+        release_preview.set()
+        controller.queue.put(None)
+        recognition.join(3)
+        for worker in workers:
+            worker.join(3)
+    assert not any(worker.is_alive() for worker in workers)
+    assert events == ['context', 'done']
 
 
 def test_parallel_local_preview_updates_while_cloud_refines(controller, released_dictation):

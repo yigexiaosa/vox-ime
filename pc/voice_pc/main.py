@@ -406,56 +406,89 @@ class Controller(QObject):
             notify('context', context)
             ocr_future = self.pool.submit(scan_screen) if self.settings.screen_ocr_enabled else None
             session = LiveAsrSession(self.offline.transcribe, periodic_sec=0.6, initial_floor_db=floor_db)
+            stopping = Event()
+            finished = Event()
+            preview_due = Event()
+            preview_lock = Lock()
             draft = ''
-            while not cancelled.is_set():
-                batch = [queue.get()]
-                while batch[-1] is not None:
-                    try:
-                        batch.append(queue.get_nowait())
-                    except Empty:
+            preview_thread = None
+
+            def emit_preview(text):
+                nonlocal draft
+                with preview_lock:
+                    if text and text != draft and not finished.is_set() and not cancelled.is_set():
+                        draft = text
+                        notify('preview', text)
+
+            def run_live_preview():
+                while not cancelled.is_set() and not stopping.is_set():
+                    if not preview_due.wait(0.2):
+                        continue
+                    preview_due.clear()
+                    while not cancelled.is_set() and not stopping.is_set() and session.should_preview():
+                        try:
+                            text = session.recognize_latest_preview()
+                        except Exception:
+                            logging.exception('Local live preview failed')
+                            return
+                        if text:
+                            emit_preview(text)
+
+            try:
+                while not cancelled.is_set():
+                    batch = [queue.get()]
+                    while batch[-1] is not None:
+                        try:
+                            batch.append(queue.get_nowait())
+                        except Empty:
+                            break
+                    stop_seen = batch[-1] is None
+                    chunks = batch[:-1] if stop_seen else batch
+                    should_preview = False
+                    for part in chunks:
+                        if session.total_samples + len(part) > 120 * 16000:
+                            notify('error', '单次听写限时两分钟，请分段录入')
+                            return
+                        should_preview |= session.append(part)
+                    if stop_seen:
                         break
-                # 积压的音频只需在最新位置预览一次，松手后直接识别完整尾段。
-                for part in batch[:-1]:
-                    if session.total_samples + len(part) > 120 * 16000:
-                        notify('error', '单次听写限时两分钟，请分段录入')
-                        return
-                    session.append(part)
-                latest = batch[-1]
-                if latest is None:
-                    break
-                if session.total_samples + len(latest) > 120 * 16000:
-                    notify('error', '单次听写限时两分钟，请分段录入')
-                    return
-                text = session.feed(latest)
-                if text and text != draft:
-                    draft = text
-                    notify('preview', text)
+                    if should_preview:
+                        if preview_thread is None:
+                            preview_thread = Thread(target=run_live_preview, name='LocalLivePreview', daemon=True)
+                            preview_thread.start()
+                        preview_due.set()
+            finally:
+                stopping.set()
+                preview_due.set()
             if cancelled.is_set():
                 return
             if not session.total_samples:
                 notify('error', '未检测到录音')
                 return
-            if not session.detector.speech_started:
+            if not session.speech_started():
                 notify('error', '未检测到说话')
                 return
-            finished = Event()
-            preview_lock = Lock()
+
+            def finalize_local():
+                # 仅本地收尾等待上一帧发出，避免旧预览盖住完整尾句。
+                if preview_thread is not None:
+                    preview_thread.join()
+                if cancelled.is_set():
+                    return draft
+                text = session.finalize() or draft
+                emit_preview(text)
+                return text
 
             def start_local_finalize():
                 future = Future()
 
                 def complete_tail():
-                    text = draft
                     try:
-                        if not cancelled.is_set():
-                            text = session.finalize() or draft
-                        with preview_lock:
-                            if text and text != draft and not finished.is_set():
-                                notify('preview', text)
+                        text = finalize_local()
                     except Exception:
                         logging.exception('Local preview failed')
-                    finally:
-                        future.set_result(text)
+                        text = draft
+                    future.set_result(text)
 
                 Thread(target=complete_tail, name='LocalFinalizePreview', daemon=True).start()
                 return future
@@ -467,13 +500,12 @@ class Controller(QObject):
                 recorded = session.recorded_audio()
                 local_future = start_local_finalize()
                 audio = encode_audio(recorded)
-                raw = draft
+                with preview_lock:
+                    raw = draft
             else:
                 local_future = None
                 audio = None
-                raw = session.finalize() or draft
-                if raw and raw != draft:
-                    notify('preview', raw)
+                raw = finalize_local()
             if cancelled.is_set():
                 return
             if not raw and not audio:
@@ -496,21 +528,22 @@ class Controller(QObject):
             if cancelled.is_set():
                 return
             start = monotonic()
-            result = self._finalize_voice(draft, '' if audio else raw, payload, audio)
+            submitted_draft = raw if audio else draft
+            result = self._finalize_voice(submitted_draft, '' if audio else raw, payload, audio)
             rewrite_failed = has_selection(context) and result.get('llm_status') == 'fallback'
             if local_future is not None and (
                     (not result.get('text') and not rewrite_failed)
                     or result.get('asr_source') in ('local_offline', 'draft_fallback')
                     or result.get('llm_status') == 'offline'):
-                raw = local_future.result() or draft
+                raw = local_future.result() or submitted_draft
                 if cancelled.is_set():
                     return
-                if raw != draft:
+                if raw != submitted_draft:
                     if result.get('route_used') == 'local' or (
                             result.get('llm_status') == 'offline' and result.get('route_used') != 'direct'):
                         result = {**result, 'text': raw, 'asr_text': raw}
                     elif raw:
-                        result = self._finalize_voice(draft, raw, payload, None)
+                        result = self._finalize_voice(submitted_draft, raw, payload, None)
             with preview_lock:
                 finished.set()
             if not result.get('text') and not (has_selection(context) and result.get('llm_status') == 'fallback'):

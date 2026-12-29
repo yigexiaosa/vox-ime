@@ -348,8 +348,10 @@ class ScreenOcrEngine:
                 except Exception:
                     return
             else:
-                self._check_vram_policy()
+                allow_gpu = self._check_vram_policy()
                 self._ensure_monitor()
+                if allow_gpu and self._worker is None and self.settings.screen_ocr_idle_unload_sec <= 0:
+                    self._scan_cuda(np.zeros((32, 32, 3), dtype=np.uint8), (0, 0, 32, 32), None, 1.0)
 
     def _ensure_monitor(self):
         with self._lock:
@@ -466,9 +468,11 @@ class ScreenOcrEngine:
                 self._worker_pid = result['pid'] if isinstance(result.get('pid'), int) else worker.pid
                 if self._idle_timer:
                     self._idle_timer.cancel()
-                self._idle_timer = Timer(self.settings.screen_ocr_idle_unload_sec, self._unload_if_idle)
-                self._idle_timer.daemon = True
-                self._idle_timer.start()
+                    self._idle_timer = None
+                if self.settings.screen_ocr_idle_unload_sec > 0:
+                    self._idle_timer = Timer(self.settings.screen_ocr_idle_unload_sec, self._unload_if_idle)
+                    self._idle_timer.daemon = True
+                    self._idle_timer.start()
                 return result['text'], result['terms']
             except Exception as error:
                 logging.warning('GPU OCR failed (%s), using CPU', type(error).__name__)
