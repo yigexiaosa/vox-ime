@@ -40,6 +40,14 @@ public final class VoiceInputMethodService extends InputMethodService {
         final LiveAsrSession speech = new LiveAsrSession(engine);
         final VoiceRouteMode routeMode = settings.voiceRouteMode();
         final AtomicBoolean previewScheduled = new AtomicBoolean();
+        volatile boolean cloudAsrReady;
+        volatile Future<?> finishPreviewTask;
+
+        void cancelLocalTail() {
+            Future<?> task = finishPreviewTask;
+            if (task != null) task.cancel(false);
+        }
+
         final ContextEnrichMode enrichMode = settings.contextEnrichMode();
         final Future<ScreenContextSanitizer.ScreenSnapshot> screenFuture;
         volatile boolean cancelled, stopping;
@@ -249,28 +257,30 @@ public final class VoiceInputMethodService extends InputMethodService {
     }
     private void process(Session s) {
         do {
-            if (s.cancelled || s.stopping) return;
+            if (s.cancelled || s.cloudAsrReady || s.stopping) return;
             try {
                 String text = s.speech.recognizeLatestPreview();
-                if (text != null && !s.cancelled) showDraft(s, text);
+                if (text != null && !s.cancelled) showDraft(s, text, 1);
             } catch (RuntimeException failure) {
                 main.post(() -> { if (active(s) && !s.stopping) abandon("本机识别失败"); });
                 return;
             } finally { s.previewScheduled.set(false); }
-        } while (!s.cancelled && !s.stopping && s.speech.shouldPreview() && s.previewScheduled.compareAndSet(false, true));
+        } while (!s.cancelled && !s.cloudAsrReady && !s.stopping && s.speech.shouldPreview()
+                && s.previewScheduled.compareAndSet(false, true));
     }
     private void finishPreview(Session s) {
-        if (s.cancelled) return;
+        if (s.cancelled || s.cloudAsrReady) return;
         try {
             String text = s.speech.finalizeLocal();
-            if (LiveAsrSession.hasSpeech(text) && !s.cancelled) showDraft(s, text);
+            if (LiveAsrSession.hasSpeech(text) && !s.cancelled) showDraft(s, text, 1);
         } catch (RuntimeException ignored) {
             // 松手后预览失败仍可使用云端定稿。
         }
     }
-    private void showDraft(Session s, String text) {
+    private void showDraft(Session s, String text, int stage) {
         main.post(() -> {
-            if (!active(s)) return;
+            if (!active(s) || (stage < 2 && s.cloudAsrReady)) return;
+            if (stage >= 2) controls("已转写，正在精校…");
             preview.setText(text);
             if (s.context.rewrite() || text.equals(s.composing)) return;
             if (!editorMatches(s)) { abandon("光标已改变"); return; }
@@ -289,6 +299,7 @@ public final class VoiceInputMethodService extends InputMethodService {
         }
         String draft = s.speech.currentDraft();
         if (s.cancelled) return;
+        if (s.routeMode != VoiceRouteMode.LOCAL) s.finishPreviewTask = inference.submit(() -> finishPreview(s));
         s.request = network.submit(() -> {
             if (s.cancelled || settings.voiceRouteMode() != s.routeMode) {
                 main.post(() -> { if (current == s) abandon("语音模式已改变"); }); return;
@@ -296,20 +307,21 @@ public final class VoiceInputMethodService extends InputMethodService {
             try {
                 VoiceFinalizer finalizer = settings.voiceFinalizer();
                 byte[] wav = s.routeMode == VoiceRouteMode.LOCAL ? null : s.speech.recordedWav();
-                VoiceContext context = ScreenContextCollector.awaitContext(s.context, s.screenFuture, s.releasedAt);
-                if (s.enrichMode != settings.contextEnrichMode()) context = s.context;
-                if (s.cancelled || settings.voiceRouteMode() != s.routeMode) {
-                    main.post(() -> { if (current == s) abandon("语音模式已改变"); });
-                    return;
-                }
-                VoiceResult result = finalizer.finalizeVoice(wav, draft, context, s.speech::finalizeLocal);
+                VoiceResult result = finalizer.finalizeVoice(wav, draft, s.context, () -> {
+                    VoiceContext enriched = ScreenContextCollector.awaitContext(s.context, s.screenFuture, s.releasedAt);
+                    if (s.cancelled || settings.voiceRouteMode() != s.routeMode) throw new InterruptedException();
+                    return s.enrichMode == settings.contextEnrichMode() ? enriched : s.context;
+                }, s.speech::finalizeLocal, (text, displayPreview) -> {
+                    s.cloudAsrReady = true;
+                    s.cancelLocalTail();
+                    if (displayPreview) showDraft(s, text, 2);
+                });
                 main.post(() -> commit(s, result));
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 main.post(() -> { if (current == s) abandon("语音处理已中断"); });
             } catch (RuntimeException error) { main.post(() -> { if (current == s) abandon("语音处理失败"); }); }
         });
-        if (s.routeMode != VoiceRouteMode.LOCAL) inference.execute(() -> finishPreview(s));
     }
     private void commit(Session s, VoiceResult result) {
         if (!active(s)) { if (current == s) abandon("输入框已切换"); return; }
@@ -345,6 +357,7 @@ public final class VoiceInputMethodService extends InputMethodService {
         generation++;
         if (s != null) {
             s.cancelled = true;
+            s.cancelLocalTail();
             if (s.screenFuture != null) s.screenFuture.cancel(true);
             s.stop();
             Future<?> request = s.request;

@@ -22,7 +22,7 @@ calls = Counter()
 
 def verify_wav(body):
     assert body['model'] == 'qwen3-asr-flash'
-    assert body['parameters']['asr_options']['enable_itn'] is True
+    assert body['parameters']['asr_options']['enable_itn'] is False
     audio = body['input']['messages'][1]['content'][0]['audio']
     assert audio.startswith('data:audio/wav;base64,')
     wav = base64.b64decode(audio.split(',', 1)[1], validate=True)
@@ -72,7 +72,7 @@ class Providers(BaseHTTPRequestHandler):
             self.reply({'output': variants[calls['direct-asr'] - 1]})
             return
         assert self.path == '/v1/chat/completions' and self.headers['Authorization'] == 'Bearer d-test'
-        assert body['model'] == 'deepseek-chat' and body['temperature'] == 0.1
+        assert body['model'] == 'deepseek-flash' and body['temperature'] == 0.1
         data = json.loads(body['messages'][1]['content'])
         assert data['voice'] == '直连转写结果'
         prompt = body['messages'][0]['content']

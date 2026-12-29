@@ -1,4 +1,5 @@
 import ctypes as ct
+import json
 import logging
 from concurrent.futures import Future
 import subprocess
@@ -11,6 +12,7 @@ from queue import Queue
 from threading import Event, Lock, Thread
 from unittest.mock import Mock, call
 
+import httpx
 import numpy as np
 import pytest
 import win32clipboard
@@ -23,6 +25,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'pc'))
 from voice_pc import context_reader, injector, weasel_bridge as ipc
 from voice_pc.context_reader import Context, enrich_with_bridge
+from voice_pc.config import Settings
+from voice_pc.direct_client import DirectClient
 from voice_pc.hub_client import encode_audio
 from voice_pc.hud import TrayController
 from voice_pc.main import Controller
@@ -686,6 +690,110 @@ def released_dictation(controller, monkeypatch):
     # 测试线程在模拟网络等待期间不运行 Qt 事件循环，只在发射线程记录事件。
     controller.event.connect(record, Qt.DirectConnection)
     return events, previewed
+
+
+def test_three_stage_cloud_asr_preempts_slow_local_preview(controller, monkeypatch):
+    monkeypatch.setattr('voice_pc.main.read_session_context', Mock(return_value=EDITOR))
+    controller.settings = Settings(_env_file=None, voice_route='direct', screen_ocr_enabled=True,
+                                   dashscope_api_key='q', llm_api_key='m')
+    controller.offline = Mock()
+    entered, release, first_preview = Event(), Event(), Event()
+    ocr = Future()
+    controller.pool.submit.return_value = ocr
+    events, workers = [], []
+
+    def capture_worker(**kwargs):
+        worker = Thread(**kwargs)
+        workers.append(worker)
+        return worker
+
+    def record(number, kind, payload):
+        events.append((kind, payload))
+        if kind == 'preview' and payload == '本地初稿':
+            first_preview.set()
+        if kind == 'preview' and payload == '阿里云准确文本':
+            ocr.set_result(('识屏上下文', ['屏幕术语'], '就绪'))
+
+    def transcribe(samples):
+        if len(samples) == 16000:
+            return '本地初稿'
+        entered.set()
+        assert release.wait(8)
+        return '过时的本地尾音'
+
+    def respond(request):
+        if request.url.host == 'dashscope.aliyuncs.com':
+            assert not ocr.done() and not release.is_set()
+            return httpx.Response(200, json={'output': {'text': '阿里云准确文本'}})
+        assert events[-1] == ('preview', '阿里云准确文本') and not release.is_set()
+        data = json.loads(json.loads(request.content)['messages'][1]['content'])
+        assert data['voice'] == '阿里云准确文本' and data['context']['screen_context'] == '识屏上下文'
+        assert '屏幕术语' in data['hotwords']
+        release.set()
+        for worker in workers:
+            worker.join(3)
+            assert not worker.is_alive()
+        return httpx.Response(200, json={'choices': [{'message': {'content': '精校后的定稿。'}}]})
+
+    monkeypatch.setattr('voice_pc.main.Thread', capture_worker)
+    controller.offline.transcribe.side_effect = transcribe
+    controller.event.connect(record, Qt.DirectConnection)
+    http = httpx.Client(transport=httpx.MockTransport(respond))
+    controller.direct = DirectClient(controller.settings, client=http)
+    recognition = Thread(target=controller.recognize, args=(3, controller.queue, controller.cancelled, EDITOR, -41.0))
+    recognition.start()
+    try:
+        controller.queue.put(np.full(16000, 0.1, dtype=np.float32))
+        assert first_preview.wait(3)
+        controller.queue.put(np.full(16000, 0.1, dtype=np.float32))
+        assert entered.wait(3)
+        controller.queue.put(np.full(3200, 0.2, dtype=np.float32))
+        controller.queue.put(None)
+        recognition.join(5)
+        assert not recognition.is_alive()
+    finally:
+        release.set()
+        controller.queue.put(None)
+        recognition.join(3)
+        for worker in workers:
+            worker.join(3)
+        http.close()
+    assert [kind for kind, _ in events] == ['context', 'preview', 'preview', 'done']
+    assert controller.offline.transcribe.call_count == 2
+    assert [text for kind, text in events if kind == 'preview'] == ['本地初稿', '阿里云准确文本']
+    assert events[-1][1][1] == '阿里云准确文本'
+    for kind, payload in events:
+        controller.update(3, kind, payload)
+    controller.injector.commit.assert_called_once_with(EDITOR, '阿里云准确文本', '精校后的定稿。', native_preedit_used=True)
+
+
+@pytest.mark.parametrize('selected,spoken', [('', '好的'), ('原文', '改为英文')])
+def test_short_and_rewrite_skip_cloud_preview(controller, monkeypatch, selected, spoken):
+    editor = replace(EDITOR, selected_text=selected)
+    monkeypatch.setattr('voice_pc.main.read_session_context', Mock(return_value=editor))
+    controller.settings = Settings(_env_file=None, voice_route='direct', screen_ocr_enabled=False,
+                                   dashscope_api_key='q', llm_api_key='m')
+    controller.offline = Mock()
+    controller.offline.transcribe.return_value = ''
+    events = []
+    controller.event.connect(lambda number, kind, payload: events.append((kind, payload)), Qt.DirectConnection)
+
+    def respond(request):
+        if request.url.host == 'dashscope.aliyuncs.com':
+            return httpx.Response(200, json={'output': {'text': spoken}})
+        assert selected
+        return httpx.Response(200, json={'choices': [{'message': {'content': 'Rewritten'}}]})
+
+    http = httpx.Client(transport=httpx.MockTransport(respond))
+    controller.direct = DirectClient(controller.settings, client=http)
+    try:
+        controller.queue.put(np.full(16000, 0.1, dtype=np.float32))
+        controller.queue.put(None)
+        controller.recognize(3, controller.queue, controller.cancelled, editor, -41.0)
+        assert [kind for kind, _ in events] == ['context', 'done']
+        assert events[-1][1][2]['text'] == ('Rewritten' if selected else spoken)
+    finally:
+        http.close()
 
 
 def test_release_does_not_wait_for_inflight_local_preview(controller, monkeypatch):

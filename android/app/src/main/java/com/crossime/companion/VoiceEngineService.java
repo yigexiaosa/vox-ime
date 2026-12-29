@@ -30,6 +30,14 @@ public final class VoiceEngineService extends Service {
         final LiveAsrSession speech = new LiveAsrSession(engine);
         final IBinder.DeathRecipient death = () -> main.post(() -> { if (active == this) cancel(); });
         final AtomicBoolean previewScheduled = new AtomicBoolean();
+        volatile boolean cloudAsrReady;
+        volatile Future<?> finishPreviewTask;
+
+        void cancelLocalTail() {
+            Future<?> task = finishPreviewTask;
+            if (task != null) task.cancel(false);
+        }
+
         final ContextEnrichMode enrichMode = settings.contextEnrichMode();
         final Future<ScreenSnapshot> screenFuture;
         volatile boolean finishing;
@@ -81,24 +89,31 @@ public final class VoiceEngineService extends Service {
         }
         return true;
     }
+    private void postPreview(Session s, String text, int stage) {
+        main.post(() -> {
+            if (active != s || s.cancelled || (stage < 2 && s.cloudAsrReady)) return;
+            reply(s, MSG_PREVIEW, text, "", null);
+        });
+    }
     private void preview(Session s) {
         do {
-            if (s.cancelled || s.finishing) return;
+            if (s.cancelled || s.cloudAsrReady || s.finishing) return;
             try {
                 String draft = s.speech.recognizeLatestPreview();
-                if (draft != null && !s.cancelled) main.post(() -> reply(s, MSG_PREVIEW, draft, "", null));
+                if (draft != null && !s.cancelled) postPreview(s, draft, 1);
             } catch (RuntimeException failure) {
                 main.post(() -> { if (!s.finishing) error(s, "本机识别失败"); });
                 return;
             } finally { s.previewScheduled.set(false); }
-        } while (!s.cancelled && !s.finishing && s.speech.shouldPreview() && s.previewScheduled.compareAndSet(false, true));
+        } while (!s.cancelled && !s.cloudAsrReady && !s.finishing && s.speech.shouldPreview()
+                && s.previewScheduled.compareAndSet(false, true));
     }
     private void finishPreview(Session s) {
-        if (s.cancelled) return;
+        if (s.cancelled || s.cloudAsrReady) return;
         try {
             String text = s.speech.finalizeLocal();
             if (LiveAsrSession.hasSpeech(text) && !s.cancelled) {
-                main.post(() -> reply(s, MSG_PREVIEW, text, "", null));
+                postPreview(s, text, 1);
             }
         } catch (RuntimeException ignored) {
             // 松手后预览失败仍可使用云端定稿。
@@ -144,19 +159,25 @@ public final class VoiceEngineService extends Service {
             });
         } else {
             byte[] wav = s.speech.recordedWav();
+            if (!s.context.rewrite()) s.finishPreviewTask = inference.submit(() -> finishPreview(s));
             s.request = network.submit(() -> refine(s, draft, wav));
-            if (!s.context.rewrite()) inference.execute(() -> finishPreview(s));
         }
     }
     private void refine(Session s, String draft, byte[] wav) {
         try {
             if (s.cancelled) return;
-            VoiceContext context = ScreenContextCollector.awaitContext(s.context, s.screenFuture, s.releasedAt);
-            if (s.enrichMode != settings.contextEnrichMode()) context = s.context;
             VoiceFinalizer finalizer = settings.voiceFinalizer();
             if (s.route != settings.voiceRouteMode()) { main.post(() -> error(s, "语音配置已更改，请重试")); return; }
             if (s.cancelled) return;
-            VoiceResult result = finalizer.finalizeVoice(wav, draft, context, s.speech::finalizeLocal);
+            VoiceResult result = finalizer.finalizeVoice(wav, draft, s.context, () -> {
+                VoiceContext enriched = ScreenContextCollector.awaitContext(s.context, s.screenFuture, s.releasedAt);
+                if (s.cancelled || s.route != settings.voiceRouteMode()) throw new InterruptedException();
+                return s.enrichMode == settings.contextEnrichMode() ? enriched : s.context;
+            }, s.speech::finalizeLocal, (text, displayPreview) -> {
+                s.cloudAsrReady = true;
+                s.cancelLocalTail();
+                if (displayPreview) postPreview(s, text, 2);
+            });
             main.post(() -> reply(s, MSG_DONE, result.text, result.notice, result));
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
@@ -186,6 +207,7 @@ public final class VoiceEngineService extends Service {
         active = null;
         if (s == null) return;
         s.cancelled = true;
+        s.cancelLocalTail();
         if (s.screenFuture != null) s.screenFuture.cancel(true);
         main.removeCallbacks(idleUnload);
         main.postDelayed(idleUnload, IDLE_UNLOAD_MS);

@@ -89,7 +89,7 @@ def test_dashscope_first(config):
             {'role': 'system', 'content': [{'text': '中英混说语音识别，优先准确识别以下专名和术语：小米、NetBird'}]},
             {'role': 'user', 'content': [{'audio': 'data:audio/ogg;base64,YXVkaW8='}]},
         ]
-        assert body['parameters']['asr_options']['enable_itn'] is True
+        assert body['parameters']['asr_options']['enable_itn'] is False
         message = {'content': [{'text': ' 开放'}, {'text': '时间 '}]}
         return httpx.Response(200, json={'output': {'choices': [{'message': message}]}})
     with connect(config, respond) as client:

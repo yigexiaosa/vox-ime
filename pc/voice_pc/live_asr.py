@@ -146,9 +146,11 @@ class LiveAsrSession:
             chunks = list(self._recorded)
         return np.concatenate(chunks) if chunks else np.empty(0, dtype=np.float32)
 
-    def _decode(self, *, final: bool) -> str | None:
+    def _decode(self, *, final: bool, should_abort: Callable[[], bool] | None = None) -> str | None:
         # 本地预览和收尾共用解码器，推理期间仍允许追加和导出录音。
         with self._decode_lock:
+            if should_abort and should_abort():
+                return None
             with self._state_lock:
                 if not final and not self._should_preview_locked():
                     return None
@@ -163,7 +165,11 @@ class LiveAsrSession:
                 audio = np.concatenate(self._chunks) if chunk_count and has_speech_in_tail and needs_decode else None
 
             if audio is not None:
+                if should_abort and should_abort():
+                    return None
                 decoded = self.transcribe(audio).strip()
+            if should_abort and should_abort():
+                return None
 
             with self._state_lock:
                 if audio is not None:
@@ -184,11 +190,11 @@ class LiveAsrSession:
                     return preview
                 return None
 
-    def recognize_latest_preview(self) -> str | None:
-        return self._decode(final=False)
+    def recognize_latest_preview(self, should_abort: Callable[[], bool] | None = None) -> str | None:
+        return self._decode(final=False, should_abort=should_abort)
 
-    def finalize(self) -> str:
-        return self._decode(final=True) or ''
+    def finalize(self, should_abort: Callable[[], bool] | None = None) -> str:
+        return self._decode(final=True, should_abort=should_abort) or ''
 
     def feed(self, chunk: np.ndarray) -> str | None:
         return self.recognize_latest_preview() if self.append(chunk) else None

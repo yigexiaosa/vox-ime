@@ -39,6 +39,7 @@ def test_dashscope():
     def send(request):
         assert request.headers['Authorization'] == 'Bearer synthetic'
         body = json.loads(request.content)
+        assert body['parameters']['asr_options']['enable_itn'] is False
         prompt, user = body['input']['messages']
         assert 'VoxIME、热词' in prompt['content'][0]['text']
         assert user['content'][0]['audio'].startswith('data:audio/wav;base64,')
@@ -51,6 +52,16 @@ def test_dashscope():
         assert result['llm_status'] == 'direct'
         client.close()
         assert not http.is_closed
+
+
+def test_will_refine():
+    with httpx.Client() as http:
+        client = DirectClient(config(llm_api_key='synthetic'), client=http)
+        assert not client.will_refine('好的', 'dictation')
+        assert not client.will_refine('明天下午开会', 'raw')
+        assert client.will_refine('明天下午开会', 'dictation')
+        assert client.will_refine('你好', 'rewrite', {'selected_text': '原文'})
+        assert not DirectClient(config(), client=http).will_refine('明天下午开会', 'dictation')
 
 
 def test_openai_asr_fallback():
@@ -95,6 +106,7 @@ def test_llm_compatibility(code):
         data = json.loads(body['messages'][1]['content'])
         assert data['voice'] == '明天下午见' and data['hotwords'] == ['VoxIME']
         assert '。' not in body['messages'][0]['content']
+        assert 'Inverse Text Normalization' in body['messages'][0]['content'].splitlines()
         if len(calls) == 1:
             assert body['thinking'] == {'type': 'disabled'}
             return httpx.Response(code)

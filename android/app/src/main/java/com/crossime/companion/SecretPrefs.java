@@ -94,7 +94,13 @@ final class SecretPrefs {
     String qwenUrl() { return prefs.getString("qwen_url", "https://dashscope.aliyuncs.com"); }
     String qwenModel() { return prefs.getString("qwen_model", "qwen3-asr-flash"); }
     String deepseekUrl() { return prefs.getString("deepseek_url", "https://api.deepseek.com"); }
-    String deepseekModel() { return prefs.getString("deepseek_model", "deepseek-chat"); }
+    String deepseekModel() {
+        String model = prefs.getString("deepseek_model", "deepseek-flash");
+        if ("deepseek-chat".equals(model) && "https://api.deepseek.com".equals(deepseekUrl())) {
+            return "deepseek-flash";
+        }
+        return model;
+    }
     boolean hasQwenKey() { return prefs.contains(QWEN_KEY); }
     boolean hasDeepseekKey() { return prefs.contains(DEEPSEEK_KEY); }
     boolean voiceAutoStart() { return prefs.getBoolean("voice_auto_start", true); }

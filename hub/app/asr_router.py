@@ -55,7 +55,7 @@ class AsrRouter:
                     {'role': 'system', 'content': [{'text': prompt}]},
                     {'role': 'user', 'content': [{'audio': audio}]},
                 ]},
-                'parameters': {'asr_options': {'enable_itn': True}},
+                'parameters': {'asr_options': {'enable_itn': False}},
             },
         )
         return _extract_dashscope_text(response.raise_for_status().json())

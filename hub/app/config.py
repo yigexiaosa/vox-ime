@@ -19,7 +19,7 @@ class HubSettings(BaseSettings):
     pc_asr_url: str = ''
     pc_asr_auth_token: str = ''
     llm_base_url: str = 'https://api.deepseek.com/v1'
-    llm_model: str = 'deepseek-chat'
+    llm_model: str = 'deepseek-flash'
     llm_api_key: str = ''
     llm_disable_thinking: bool = True
     punctuation_style: Literal['auto', 'casual', 'formal'] = 'auto'

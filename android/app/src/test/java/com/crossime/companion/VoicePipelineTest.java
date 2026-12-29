@@ -180,6 +180,34 @@ public final class VoicePipelineTest {
             return failLlm ? super.refineDeepSeek(spoken, context) : new LlmOutcome(spoken + "校对", "ok", context.mode);
         }
     }
+    static void progressiveDisplay() throws Exception {
+        for (String cloud : List.of("千问转写结果", "好呀", "改成英文", "")) {
+            VoiceContext base = cloud.equals("改成英文") ? REWRITE : DICTATE;
+            VoiceContext enriched = base.withScreen("屏幕上下文", List.of("OCR"));
+            List<String> steps = new ArrayList<>();
+            DirectVoiceClient direct = new DirectVoiceClient(null, "", http("1", "test"), "test") {
+                @Override String transcribeQwen(byte[] audio) throws IOException {
+                    steps.add("识别");
+                    if (cloud.isEmpty()) throw new IOException();
+                    return cloud;
+                }
+                @Override LlmOutcome refineDeepSeek(String spoken, VoiceContext context) {
+                    check(context == enriched && spoken.equals(cloud.isEmpty() ? "完整本地稿" : cloud));
+                    steps.add("精校");
+                    return new LlmOutcome("定稿", "ok", context.mode);
+                }
+            };
+            VoiceResult result = new VoiceFinalizer(DIRECT, null, direct).finalizeVoice(WAV, "草稿", base,
+                    () -> { steps.add("上下文"); return enriched; },
+                    () -> { steps.add("本机收尾"); return "完整本地稿"; },
+                    (text, displayPreview) -> {
+                        check(text.equals(cloud) && displayPreview == cloud.equals("千问转写结果"));
+                        steps.add("停止本机识别");
+                    });
+            check(steps.equals(List.of("识别", cloud.isEmpty() ? "本机收尾" : "停止本机识别", "上下文", "精校")));
+            check(result.text.equals("定稿") && result.asrText.equals(cloud.isEmpty() ? "完整本地稿" : cloud));
+        }
+    }
     static void routing() {
         FakeHub hub = new FakeHub();
         FakeDirect direct = new FakeDirect();
@@ -224,7 +252,7 @@ public final class VoicePipelineTest {
         HubVoiceClient hub = new HubVoiceClient(http(args[0], "hub-test"));
         HubVoiceClient.HealthResult health = hub.health();
         check(health.status.equals("ok") && health.asrConfigured && health.llmConfigured);
-        DirectVoiceClient direct = new DirectVoiceClient(http(args[1], "q-test"), "qwen3-asr-flash", http(args[1], "d-test"), "deepseek-chat");
+        DirectVoiceClient direct = new DirectVoiceClient(http(args[1], "q-test"), "qwen3-asr-flash", http(args[1], "d-test"), "deepseek-flash");
         check(new VoiceFinalizer(AUTO, hub, direct).finalizeVoice(WAV, "草稿", DICTATE).text.equals("中枢校对完成"));
         check(hub.finalizeVoice(WAV, "改写", REWRITE).text.equals("原文已改写"));
         check(hub.finalizeVoice(null, "本机识别结果", DICTATE).asrSource.equals("local"));
@@ -237,7 +265,7 @@ public final class VoicePipelineTest {
         check(new VoiceFinalizer(DIRECT, hub, direct).finalizeVoice(WAV,"",REWRITE).text.equals("直连改写完成"));
     }
     public static void main(String[] args) throws Exception {
-        if (args.length == 0) { json(); audio(); coalescing(); context(); guard(); routing(); }
+        if (args.length == 0) { json(); audio(); coalescing(); context(); guard(); routing(); progressiveDisplay(); }
         else integration(args);
         System.out.println(args.length == 0 ? "Voice unit tests passed" : "Voice HTTP integration passed");
     }

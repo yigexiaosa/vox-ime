@@ -408,26 +408,37 @@ class Controller(QObject):
             session = LiveAsrSession(self.offline.transcribe, periodic_sec=0.6, initial_floor_db=floor_db)
             stopping = Event()
             finished = Event()
+            cloud_ready = Event()
+            preview_stage = 0
             preview_due = Event()
             preview_lock = Lock()
             draft = ''
             preview_thread = None
 
-            def emit_preview(text):
-                nonlocal draft
+            def emit_preview(text, *, stage=1):
+                nonlocal draft, preview_stage
                 with preview_lock:
-                    if text and text != draft and not finished.is_set() and not cancelled.is_set():
+                    if not text or finished.is_set() or cancelled.is_set() or stage < preview_stage:
+                        return
+                    if stage == 1 and cloud_ready.is_set():
+                        return
+                    # 即使两份文字相同，也要阻止迟到的本地结果覆盖云端稿。
+                    preview_stage = stage
+                    if text != draft:
                         draft = text
                         notify('preview', text)
 
+            def stop_local():
+                return cancelled.is_set() or cloud_ready.is_set()
+
             def run_live_preview():
-                while not cancelled.is_set() and not stopping.is_set():
+                while not stop_local() and not stopping.is_set():
                     if not preview_due.wait(0.2):
                         continue
                     preview_due.clear()
-                    while not cancelled.is_set() and not stopping.is_set() and session.should_preview():
+                    while not stop_local() and not stopping.is_set() and session.should_preview():
                         try:
-                            text = session.recognize_latest_preview()
+                            text = session.recognize_latest_preview(should_abort=stop_local)
                         except Exception:
                             logging.exception('Local live preview failed')
                             return
@@ -458,6 +469,7 @@ class Controller(QObject):
                             preview_thread.start()
                         preview_due.set()
             finally:
+                released_at = monotonic()
                 stopping.set()
                 preview_due.set()
             if cancelled.is_set():
@@ -470,12 +482,14 @@ class Controller(QObject):
                 return
 
             def finalize_local():
+                if stop_local():
+                    return draft
                 # 仅本地收尾等待上一帧发出，避免旧预览盖住完整尾句。
                 if preview_thread is not None:
                     preview_thread.join()
-                if cancelled.is_set():
+                if stop_local():
                     return draft
-                text = session.finalize() or draft
+                text = session.finalize(should_abort=stop_local) or draft
                 emit_preview(text)
                 return text
 
@@ -492,6 +506,7 @@ class Controller(QObject):
 
                 Thread(target=complete_tail, name='LocalFinalizePreview', daemon=True).start()
                 return future
+
 
             direct = self._direct_client()
             send_audio = self.settings.cloud_asr_finalize and (self._uses_hub() or (
@@ -513,11 +528,16 @@ class Controller(QObject):
                 return
             payload = context.payload()
             screen_text, screen_terms, ocr_summary = '', [], '关闭'
-            if ocr_future is not None:
+
+            def collect_ocr(timeout):
+                nonlocal ocr_future, screen_text, screen_terms, ocr_summary
+                if ocr_future is None:
+                    return
+                capture, ocr_future = ocr_future, None
                 try:
-                    screen_text, screen_terms, ocr_summary = ocr_future.result(timeout=0.35)
+                    screen_text, screen_terms, ocr_summary = capture.result(timeout=timeout)
                 except TimeoutError:
-                    ocr_future.cancel()
+                    capture.cancel()
                     ocr_summary = '超时(>350ms)'
                 except Exception as error:
                     ocr_summary = f'失败({type(error).__name__})'
@@ -525,25 +545,54 @@ class Controller(QObject):
                     payload['screen_context'] = screen_text
                 if screen_terms:
                     payload['screen_terms'] = screen_terms
-            if cancelled.is_set():
-                return
+
             start = monotonic()
-            submitted_draft = raw if audio else draft
-            result = self._finalize_voice(submitted_draft, '' if audio else raw, payload, audio)
-            rewrite_failed = has_selection(context) and result.get('llm_status') == 'fallback'
-            if local_future is not None and (
-                    (not result.get('text') and not rewrite_failed)
-                    or result.get('asr_source') in ('local_offline', 'draft_fallback')
-                    or result.get('llm_status') == 'offline'):
-                raw = local_future.result() or submitted_draft
+            if audio and not self._uses_hub() and self._voice_route() != 'local' and direct and direct.asr_configured:
+                if ocr_future is not None and ocr_future.done():
+                    collect_ocr(0)
+                hotwords = self._read_hotwords() or []
+                asr_terms = list(dict.fromkeys([*screen_terms, *hotwords]))
+                asr_text, asr_source = direct.transcribe(audio, asr_terms)
                 if cancelled.is_set():
                     return
-                if raw != submitted_draft:
-                    if result.get('route_used') == 'local' or (
-                            result.get('llm_status') == 'offline' and result.get('route_used') != 'direct'):
-                        result = {**result, 'text': raw, 'asr_text': raw}
-                    elif raw:
-                        result = self._finalize_voice(submitted_draft, raw, payload, None)
+                mode = 'rewrite' if has_selection(context) else 'dictation'
+                if asr_text:
+                    cloud_ready.set()
+                    if mode == 'dictation' and direct.will_refine(asr_text, mode, payload):
+                        emit_preview(asr_text, stage=2)
+                else:
+                    asr_text = local_future.result() or raw
+                if cancelled.is_set():
+                    return
+                if not asr_text:
+                    notify('error', '没听清，请再说一次')
+                    return
+                collect_ocr(max(0.0, 0.35 - (monotonic() - released_at)))
+                if cancelled.is_set():
+                    return
+                text, status, tier = direct.refine(asr_text, mode, payload, hotwords)
+                result = {'text': text, 'asr_text': asr_text, 'asr_source': asr_source, 'llm_status': status,
+                          'polish_tier': tier, 'route_used': 'direct', 'mode': mode}
+            else:
+                collect_ocr(0.35)
+                if cancelled.is_set():
+                    return
+                submitted_draft = raw if audio else draft
+                result = self._finalize_voice(submitted_draft, '' if audio else raw, payload, audio)
+                rewrite_failed = has_selection(context) and result.get('llm_status') == 'fallback'
+                if local_future is not None and (
+                        (not result.get('text') and not rewrite_failed)
+                        or result.get('asr_source') in ('local_offline', 'draft_fallback')
+                        or result.get('llm_status') == 'offline'):
+                    raw = local_future.result() or submitted_draft
+                    if cancelled.is_set():
+                        return
+                    if raw != submitted_draft:
+                        if result.get('route_used') == 'local' or (
+                                result.get('llm_status') == 'offline' and result.get('route_used') != 'direct'):
+                            result = {**result, 'text': raw, 'asr_text': raw}
+                        elif raw:
+                            result = self._finalize_voice(submitted_draft, raw, payload, None)
             with preview_lock:
                 finished.set()
             if not result.get('text') and not (has_selection(context) and result.get('llm_status') == 'fallback'):
