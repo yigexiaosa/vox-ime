@@ -67,6 +67,9 @@ class Providers(BaseHTTPRequestHandler):
         if self.path == '/api/v1/services/aigc/multimodal-generation/generation':
             assert self.headers['Authorization'] == 'Bearer q-test'
             verify_wav(body)
+            system, user = body['input']['messages']
+            assert system == {'role': 'system', 'content': [{'text': '中英混说语音识别，保持中英文与标点自然准确。'}]}
+            assert user['role'] == 'user'
             calls['direct-asr'] += 1
             variants = [choices([{'text': '直连'}, {'text': '转写结果。。'}]), choices('直连转写结果'), {'text': '直连转写结果。。'}]
             self.reply({'output': variants[calls['direct-asr'] - 1]})
@@ -76,6 +79,13 @@ class Providers(BaseHTTPRequestHandler):
         data = json.loads(body['messages'][1]['content'])
         assert data['voice'] == '直连转写结果'
         prompt = body['messages'][0]['content']
+        if data['context']['selected_text']:
+            assert list(data) == ['context', 'voice']
+        else:
+            assert list(data) == ['task', 'context', 'voice']
+            assert data['task'] == '只改明确的同音错字、专名大小写和明显不自然的标点，尽量保留原话'
+            assert 'Inverse Text Normalization' in prompt and 'screen_terms' in prompt
+            assert data['task'] not in prompt
         assert all(word in prompt for word in ('语音转文字', '标点', '换行'))
         assert not any(word in prompt for word in ('。', '使用完整书面标点', '省略句末句号', 'Gemini', '三点不对四点'))
         if 'thinking' in body:

@@ -551,8 +551,7 @@ class Controller(QObject):
                 if ocr_future is not None and ocr_future.done():
                     collect_ocr(0)
                 hotwords = self._read_hotwords() or []
-                asr_terms = list(dict.fromkeys([*screen_terms, *hotwords]))
-                asr_text, asr_source = direct.transcribe(audio, asr_terms)
+                asr_text, asr_source = direct.transcribe(audio, hotwords, screen_terms)
                 if cancelled.is_set():
                     return
                 mode = 'rewrite' if has_selection(context) else 'dictation'

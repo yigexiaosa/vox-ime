@@ -4,6 +4,29 @@ import time
 import httpx
 
 
+def format_asr_terms(stable_terms, screen_terms=(), *, max_stable=96, max_stable_chars=450,
+                     max_screen=24, max_chars=600) -> str:
+    # 固定为屏幕词留出空间，避免屏幕内容改变时连带截短个人词库。
+    terms = []
+    seen = set()
+    used = 0
+    for source, count_limit, char_limit in (
+        (stable_terms, max_stable, min(max_stable_chars, max_chars)),
+        (screen_terms, max_screen, max_chars),
+    ):
+        start = len(terms)
+        for term in source:
+            if not term or term in seen:
+                continue
+            added = len(term) + int(bool(terms))
+            if len(terms) - start >= count_limit or used + added > char_limit:
+                break
+            terms.append(term)
+            seen.add(term)
+            used += added
+    return '、'.join(terms)
+
+
 def _extract_dashscope_text(payload):
     output = payload.get('output') if isinstance(payload, dict) else None
     if not isinstance(output, dict):
@@ -40,11 +63,11 @@ class AsrRouter:
             self.next_probe = time.monotonic() + 5
         return self.online
 
-    async def _dashscope_transcribe(self, audio_bytes, content_type, hotwords):
+    async def _dashscope_transcribe(self, audio_bytes, content_type, hotwords, screen_terms=()):
         config = self.settings
         mime = (content_type or '').partition(';')[0].strip().lower() or 'audio/wav'
         audio = f'data:{mime};base64,{base64.b64encode(audio_bytes).decode("ascii")}'
-        terms = '、'.join(hotwords[:120])[:600]
+        terms = format_asr_terms(hotwords, screen_terms)
         prompt = f'中英混说语音识别，优先准确识别以下专名和术语：{terms}' if terms else ''
         response = await self.client.post(
             config.dashscope_asr_url, headers={'Authorization': f'Bearer {config.dashscope_api_key}'},
@@ -60,11 +83,11 @@ class AsrRouter:
         )
         return _extract_dashscope_text(response.raise_for_status().json())
 
-    async def transcribe(self, audio_bytes, filename, content_type, hotwords):
+    async def transcribe(self, audio_bytes, filename, content_type, hotwords, screen_terms=()):
         config = self.settings
         if config.dashscope_api_key:
             try:
-                text = await self._dashscope_transcribe(audio_bytes, content_type, hotwords)
+                text = await self._dashscope_transcribe(audio_bytes, content_type, hotwords, screen_terms)
                 if text:
                     return text, 'dashscope'
             except (httpx.HTTPError, ValueError):
@@ -76,7 +99,7 @@ class AsrRouter:
         if config.fallback_asr_base_url and config.fallback_asr_api_key and config.fallback_asr_model:
             targets.append(('cloud', config.fallback_asr_base_url.rstrip('/') + '/audio/transcriptions',
                             config.fallback_asr_api_key, {'model': config.fallback_asr_model,
-                            'prompt': '、'.join(hotwords)[:500]}))
+                            'prompt': format_asr_terms(hotwords, screen_terms, max_chars=500)}))
         for source, url, key, data in targets:
             try:
                 response = await self.client.post(url, headers={'Authorization': f'Bearer {key}'},

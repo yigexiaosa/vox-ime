@@ -728,7 +728,8 @@ def test_three_stage_cloud_asr_preempts_slow_local_preview(controller, monkeypat
         assert events[-1] == ('preview', '阿里云准确文本') and not release.is_set()
         data = json.loads(json.loads(request.content)['messages'][1]['content'])
         assert data['voice'] == '阿里云准确文本' and data['context']['screen_context'] == '识屏上下文'
-        assert '屏幕术语' in data['hotwords']
+        assert '屏幕术语' in data['context']['screen_terms']
+        assert list(data) == ['hotwords', 'corrections', 'task', 'context', 'voice']
         release.set()
         for worker in workers:
             worker.join(3)

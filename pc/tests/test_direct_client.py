@@ -41,7 +41,7 @@ def test_dashscope():
         body = json.loads(request.content)
         assert body['parameters']['asr_options']['enable_itn'] is False
         prompt, user = body['input']['messages']
-        assert 'VoxIME、热词' in prompt['content'][0]['text']
+        assert '热词、VoxIME' in prompt['content'][0]['text']
         assert user['content'][0]['audio'].startswith('data:audio/wav;base64,')
         return httpx.Response(200, json={'output': {'choices': [{'message': {'content': [{'text': '好呀。。。'}]}}]}})
 
@@ -104,6 +104,8 @@ def test_llm_compatibility(code):
         body = json.loads(request.content)
         calls.append(body)
         data = json.loads(body['messages'][1]['content'])
+        assert list(data) == ['hotwords', 'corrections', 'task', 'context', 'voice']
+        assert data['task'] not in body['messages'][0]['content']
         assert data['voice'] == '明天下午见' and data['hotwords'] == ['VoxIME']
         assert '。' not in body['messages'][0]['content']
         assert 'Inverse Text Normalization' in body['messages'][0]['content'].splitlines()
@@ -118,6 +120,26 @@ def test_llm_compatibility(code):
         client = DirectClient(config(llm_api_key='synthetic'), client=http)
         result = client.finalize('', '明天下午见。', {'app_name': 'WeChat.exe'}, hotwords=['VoxIME'])
         assert len(calls) == 2 and result['text'] == '明天下午见' and result['polish_tier'] == 'light'
+
+
+def test_dictation_prefix_across_tiers():
+    prefixes = []
+    tasks = []
+
+    def send(request):
+        system, user = json.loads(request.content)['messages']
+        data = json.loads(user['content'])
+        assert data['hotwords'] == ['VoxIME']
+        assert data['context']['screen_terms'] == [data['voice']]
+        prefixes.append((system, user['content'].split('"task":', 1)[0]))
+        tasks.append(data['task'])
+        return httpx.Response(200, json={'choices': [{'message': {'content': data['voice']}}]})
+
+    with httpx.Client(transport=httpx.MockTransport(send)) as http:
+        client = DirectClient(config(llm_api_key='synthetic'), client=http)
+        for voice in ['明天下午开会', '嗯明天开会', '改成明天开会']:
+            client.finalize('', voice, {'screen_terms': [voice]}, hotwords=['VoxIME'])
+    assert len(set(tasks)) == 3 and prefixes[0] == prefixes[1] == prefixes[2]
 
 
 def test_guard_and_rewrite():

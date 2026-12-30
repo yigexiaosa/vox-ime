@@ -120,13 +120,12 @@ def create_app(config=None, transport=None):
         item.context.screen_context = visible(item.context.screen_context)[:1200]
         item.context.screen_terms = [term[:40] for raw in item.context.screen_terms if (term := visible(raw))][:60]
         if audio:
-            asr_terms = list(dict.fromkeys([
-                *item.context.screen_terms[:24],
+            stable_asr_terms = list(dict.fromkeys([
                 *vocabulary['manual_terms'],
                 *vocabulary['corrections'].values(),
                 *vocabulary['rime_terms'],
             ]))
-            text, source = await app.state.asr.transcribe(*audio, asr_terms)
+            text, source = await app.state.asr.transcribe(*audio, stable_asr_terms, item.context.screen_terms)
         text = speech(text or '') or speech(item.draft_text)
         item.context.selected_text = visible(item.context.selected_text)
         if not text:
