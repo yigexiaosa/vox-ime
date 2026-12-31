@@ -85,6 +85,7 @@ class Providers(BaseHTTPRequestHandler):
             assert list(data) == ['task', 'context', 'voice']
             assert data['task'] == '只改明确的同音错字、专名大小写和明显不自然的标点，尽量保留原话'
             assert 'Inverse Text Normalization' in prompt and 'screen_terms' in prompt
+            assert 'context.before_cursor' in prompt and 'screen_context' in prompt
             assert data['task'] not in prompt
         assert all(word in prompt for word in ('语音转文字', '标点', '换行'))
         assert not any(word in prompt for word in ('。', '使用完整书面标点', '省略句末句号', 'Gemini', '三点不对四点'))

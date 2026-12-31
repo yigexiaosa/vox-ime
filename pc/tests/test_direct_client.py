@@ -109,6 +109,7 @@ def test_llm_compatibility(code):
         assert data['voice'] == '明天下午见' and data['hotwords'] == ['VoxIME']
         assert '。' not in body['messages'][0]['content']
         assert 'Inverse Text Normalization' in body['messages'][0]['content'].splitlines()
+        assert '只输出 voice 对应的校对文本，绝对不要复述、拼接或输出 context.before_cursor 或 screen_context 中的已有文字' in body['messages'][0]['content'].splitlines()
         if len(calls) == 1:
             assert body['thinking'] == {'type': 'disabled'}
             return httpx.Response(code)
