@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QApplication
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from voice_pc.config import Settings
-from voice_pc.direct_client import DirectClient, choose_tier
+from voice_pc.direct_client import DirectClient, choose_tier, collapsed, units
 from voice_pc.hub_client import HubClient
 from voice_pc.main import Controller
 
@@ -141,6 +141,14 @@ def test_dictation_prefix_across_tiers():
         for voice in ['明天下午开会', '嗯明天开会', '改成明天开会']:
             client.finalize('', voice, {'screen_terms': [voice]}, hotwords=['VoxIME'])
     assert len(set(tasks)) == 3 and prefixes[0] == prefixes[1] == prefixes[2]
+
+
+def test_collapse_guard_counts_phone_digits_individually():
+    assert not collapsed('幺三八零零一三八零零零', '13800138000')
+    assert not collapsed('我的手机号是一三八零零一三八零零零', '我的手机号是13800138000。')
+    assert collapsed('幺三八零零一三八零零零', '138')
+    assert collapsed('13800138000', '138')
+    assert units('13800138000') == 1
 
 
 def test_guard_and_rewrite():

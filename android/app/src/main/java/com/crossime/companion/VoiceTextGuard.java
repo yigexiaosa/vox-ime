@@ -6,6 +6,7 @@ import java.util.regex.*;
 
 final class VoiceTextGuard {
     private static final Pattern UNIT = Pattern.compile("[\u3400-\u9fff]|[A-Za-z0-9]+(?:[.\\-_'][A-Za-z0-9]+)*");
+    private static final Pattern COLLAPSE_UNIT = Pattern.compile("[\u3400-\u9fff]|[0-9]|[A-Za-z]+(?:['\\-_][A-Za-z]+)*");
     private static final String DIGITS = "零一二三四五六七八九";
     private static final Pattern VERSION = Pattern.compile("(?<=[A-Za-z]) *([" + DIGITS + "])点([" + DIGITS + "])(?![" + DIGITS + "十百刻分秒])");
     private static final Pattern CORRECTION = Pattern.compile("不对|算了|重来|不是|改成|说错了|重说|应该说|另外一个点|首先|第一|回到前面|刚才说的");
@@ -15,15 +16,18 @@ final class VoiceTextGuard {
             "com.tencent.tim", "com.ss.android.lark", "com.alibaba.android.rimet", "org.telegram.messenger", "com.discord",
             "com.slack", "com.whatsapp", "org.thoughtcrime.securesms");
     static String visible(String text) { return text.replaceAll("[\u200b\u2060\ufeff\ufffc]", "").trim(); }
-    static int units(String text) {
-        Matcher words = UNIT.matcher(text);
+    private static int countPattern(Pattern pattern, String text) {
+        Matcher words = pattern.matcher(text);
         int count = 0;
         while (words.find()) count++;
         return count;
     }
+    static int units(String text) {
+        return countPattern(UNIT, text);
+    }
     static boolean collapsed(String spoken, String polished) {
-        int count = units(spoken);
-        return count >= 8 && 2 * units(polished) < count;
+        int count = countPattern(COLLAPSE_UNIT, spoken);
+        return count >= 8 && 2 * countPattern(COLLAPSE_UNIT, polished) < count;
     }
     static String spokenVersionsToDigits(String text) {
         Matcher version = VERSION.matcher(text);

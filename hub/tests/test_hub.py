@@ -426,6 +426,10 @@ def test_tiers_and_guard():
     for value in ['三点五十分', 'Zoom 三点五十分', 'Zoom五点一刻']:
         assert spoken_versions_to_digits(value) == value
     assert not collapsed('一二三四五六七八', '一二三四')
+    assert not collapsed('幺三八零零一三八零零零', '13800138000')
+    assert not collapsed('我的手机号是一三八零零一三八零零零', '我的手机号是13800138000。')
+    assert collapsed('幺三八零零一三八零零零', '138')
+    assert collapsed('13800138000', '138')
     for value in ['好吗？', '好！', '好...', '好……']:
         assert apply_punctuation_style(value, 'auto', 'Feishu.exe') == value
     for text, tier in [('这个这个', 'medium'), ('嗯好的', 'medium'), ('三点不对四点', 'restructure'),

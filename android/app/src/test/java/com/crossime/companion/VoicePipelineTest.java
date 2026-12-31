@@ -155,6 +155,11 @@ public final class VoicePipelineTest {
         check(chooseTier("改成英文", "rewrite", REWRITE, 3).equals("rewrite"));
         check(spokenVersionsToDigits("GPT五点二").equals("GPT 5.2"));
         check(collapsed("今天下午我们一起开会", "好"));
+        check(!collapsed("幺三八零零一三八零零零", "13800138000"));
+        check(!collapsed("我的手机号是一三八零零一三八零零零", "我的手机号是13800138000。"));
+        check(collapsed("幺三八零零一三八零零零", "138"));
+        check(collapsed("13800138000", "138"));
+        check(units("13800138000") == 1);
         check(applyPunctuationStyle("你好。", "com.tencent.mm").equals("你好"));
         check(unwrapLlmOutput(stripThinkTags("<think>秘密</think>```json\n{\"text\":\"结果\"}\n```"), "输入").equals("结果"));
     }

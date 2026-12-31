@@ -2,6 +2,7 @@ import re
 
 _INVISIBLE = re.compile('[\u200b\u2060\ufeff\ufffc]')
 _UNITS = re.compile(r"[\u3400-\u9fff]|[A-Za-z0-9]+(?:[.\-_'][A-Za-z0-9]+)*")
+_COLLAPSE_UNITS = re.compile(r"[\u3400-\u9fff]|[0-9]|[A-Za-z]+(?:['\-_][A-Za-z]+)*")
 _DIGITS = '零一二三四五六七八九'
 _VERSION = re.compile(rf'(?<=[A-Za-z]) *([{_DIGITS}])点([{_DIGITS}])(?![{_DIGITS}十百刻分秒])')
 _CHAT_APPS = {'wechat', 'weixin', 'qq', 'tim', 'feishu', 'lark', 'dingtalk',
@@ -19,9 +20,13 @@ def units(text: str) -> int:
     return len(_UNITS.findall(text))
 
 
+def _collapse_units(text: str) -> int:
+    return len(_COLLAPSE_UNITS.findall(text))
+
+
 def collapsed(spoken: str, polished: str) -> bool:
-    original = units(spoken)
-    return original >= 8 and 2 * units(polished) < original
+    original = _collapse_units(spoken)
+    return original >= 8 and 2 * _collapse_units(polished) < original
 
 
 def spoken_versions_to_digits(text: str) -> str:
