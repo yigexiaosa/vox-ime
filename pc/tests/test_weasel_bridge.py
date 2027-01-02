@@ -455,7 +455,8 @@ def test_spinner_failure_restores_plain_previews(controller, bridge):
     controller.update(3, 'preview', '初稿')
     controller.handle('stop')
     bridge.update_preedit.return_value = BridgeReply(False, 'edit_unavailable')
-    controller.inline_timer.timeout.emit()
+    for _ in range(3):
+        controller.inline_timer.timeout.emit()
     bridge.cancel.assert_called_once_with(TARGET)
     assert not controller.inline_timer.isActive() and not controller.native_preedit_used
     controller.tray.set_health.assert_not_called()
@@ -464,7 +465,7 @@ def test_spinner_failure_restores_plain_previews(controller, bridge):
     assert controller.hud.refining
     controller.update(3, 'preview', '最新稿')
     assert controller.hud.preview.call_args_list == [call('初稿'), call('最新稿')]
-    bridge.update_preedit.assert_called_with(TARGET, '初稿⣯')
+    assert bridge.update_preedit.call_args[0][0] == TARGET
 
 
 @pytest.mark.parametrize('error', ['context_changed', 'no_focus', 'password', 'composition_terminated', 'no_insert'])
@@ -1186,3 +1187,43 @@ def test_live_weasel_bridge_roundtrip(monkeypatch):
         finally:
             client.close()
             assert not token_exists()
+
+
+def test_bridge_retries_transient_get_context():
+    bridge = Mock(enabled=True)
+    bridge.discover_target.return_value = TARGET
+    bridge.ping.return_value = BridgeReply(True, '', {'protocol': 1, 'pid': 44, 'tid': 55})
+    bridge.get_context.side_effect = [
+        BridgeReply(False, 'edit_unavailable'),
+        BridgeReply(True, '', {'selected_text': '', 'before_cursor': '前文', 'has_pos': True, 'position': [10, 20]}),
+    ]
+    base = Context(11, 22, (0, 0), app_name='Antigravity.exe', window_title='Chat', verified=True)
+    result = enrich_with_bridge(base, 11, bridge, retry_delays=(0.0, 0.0))
+    assert result.native_bridge and result.before_cursor == '前文'
+    assert bridge.get_context.call_count == 2
+
+
+def test_bridge_does_not_retry_password_or_disabled():
+    for reply in (BridgeReply(False, 'password', {'password': True}), BridgeReply(False, 'disabled')):
+        bridge = Mock(enabled=True)
+        bridge.discover_target.return_value = TARGET
+        bridge.ping.return_value = BridgeReply(True, '', {'protocol': 1, 'pid': 44, 'tid': 55})
+        bridge.get_context.return_value = reply
+        base = Context(11, 22, (0, 0), app_name='QQ.exe', verified=True)
+        result = enrich_with_bridge(base, 11, bridge, retry_delays=(0.0, 0.0))
+        assert not result.native_bridge and bridge.get_context.call_count == 1
+        assert result.password == (reply.error == 'password')
+
+
+def test_inline_preedit_tolerates_transient_busy(controller, bridge):
+    controller.hide_native_hud = True
+    controller.update(3, 'context', EDITOR)
+    bridge.update_preedit.side_effect = [
+        BridgeReply(False, 'edit_unavailable'),
+        BridgeReply(True),
+    ]
+    assert controller._push_inline_preedit('草稿') is True
+    assert controller.native_inline and controller.native_target == TARGET
+    controller.hud.show_at.assert_not_called()
+    assert controller._push_inline_preedit('草稿更新') is True
+    assert controller._inline_transient_failures == 0

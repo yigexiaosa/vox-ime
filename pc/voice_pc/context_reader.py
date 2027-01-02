@@ -94,27 +94,52 @@ def read_window_metadata(hwnd) -> tuple[str, str]:
     return app, title
 
 
-def enrich_with_bridge(context: Context, expected_hwnd: int, bridge) -> Context:
+TRANSIENT_BRIDGE_ERRORS = frozenset({'edit_unavailable', 'no_focus', 'no_selection', 'timeout'})
+
+
+def enrich_with_bridge(context: Context, expected_hwnd: int, bridge, *,
+                       cancelled=None, retry_delays=(0.04, 0.08)) -> Context:
     if not bridge or not bridge.enabled or context.password or (expected_hwnd and context.hwnd != expected_hwnd):
         return context
-    target = bridge.discover_target(expected_hwnd or context.hwnd)
-    if not target:
+    target = None
+    reply = None
+    last_error = ''
+    for delay in (0.0, *retry_delays):
+        if delay > 0:
+            if cancelled is not None:
+                if cancelled.wait(delay):
+                    return context
+            else:
+                time.sleep(delay)
+        target = bridge.discover_target(expected_hwnd or context.hwnd)
+        if not target:
+            last_error = 'no_target'
+            continue
+        ping = bridge.ping(target)
+        if not ping.ok:
+            last_error = ping.error or 'ping_failed'
+            if last_error in TRANSIENT_BRIDGE_ERRORS:
+                continue
+            break
+        if context.focus and context.focus != target.focus_hwnd:
+            return replace(context, verified=False)
+        reply = bridge.get_context(target)
+        data = reply.data
+        if reply.error == 'password' or data.get('password'):
+            return replace(context, verified=False, password=True, selected_text='', before_cursor='',
+                           native_bridge=False, native_transitory=False, bridge_target=None)
+        if reply.ok:
+            break
+        last_error = reply.error or 'get_context_failed'
+        if last_error not in TRANSIENT_BRIDGE_ERRORS:
+            break
+    if not target or not reply or not reply.ok:
+        if target and last_error:
+            logging.warning('Weasel bridge unavailable (%s, app=%s)', last_error, context.app_name or 'unknown')
+        else:
+            logging.info('Weasel bridge unavailable (%s)', last_error or 'no_target')
         return context
-    ping = bridge.ping(target)
-    if not ping.ok:
-        logging.info('Weasel bridge unavailable (%s)', ping.error)
-        return context
-    if context.focus and context.focus != target.focus_hwnd:
-        return replace(context, verified=False)
-    reply = bridge.get_context(target)
     data = reply.data
-    if not reply.ok:
-        logging.info('Weasel bridge unavailable (%s)', reply.error)
-    if reply.error == 'password' or data.get('password'):
-        return replace(context, verified=False, password=True, selected_text='', before_cursor='',
-                       native_bridge=False, native_transitory=False, bridge_target=None)
-    if not reply.ok:
-        return context
     selected, before = data.get('selected_text'), data.get('before_cursor')
     if not isinstance(selected, str) or not isinstance(before, str) or len(selected) > 10000 or len(before) > 300:
         return replace(context, verified=False)
@@ -139,7 +164,7 @@ def read_session_context(expected_hwnd, bridge=None, cancelled=None, timeout=0.9
     context = read_stable_context(expected_hwnd, cancelled=cancelled, timeout=timeout, delays=delays)
     if cancelled is not None and cancelled.is_set():
         return context
-    return enrich_with_bridge(context, expected_hwnd, bridge)
+    return enrich_with_bridge(context, expected_hwnd, bridge, cancelled=cancelled)
 
 
 def inspect_control(context):

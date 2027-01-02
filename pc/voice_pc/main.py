@@ -871,6 +871,7 @@ class Controller(QObject):
         self.native_preedit_used = False
         self.native_draft = ''
         self.inline_phase = 0
+        self._inline_transient_failures = 0
 
     def _cancel_native(self):
         self.inline_timer.stop()
@@ -918,8 +919,15 @@ class Controller(QObject):
     def _push_inline_preedit(self, text):
         reply = self.bridge.update_preedit(self.native_target, text)
         if reply.ok or reply.ambiguous:
+            self._inline_transient_failures = 0
             self.native_preedit_used = True
             return True
+        if reply.error in ('edit_unavailable', 'keyboard_busy', 'timeout'):
+            failures = getattr(self, '_inline_transient_failures', 0) + 1
+            self._inline_transient_failures = failures
+            if failures <= 2:
+                logging.warning('Weasel inline preedit busy (%s), retry %d/2', reply.error, failures)
+                return True
         self.inline_timer.stop()
         if reply.error == 'composition_terminated':
             self._reset_native()
@@ -929,6 +937,7 @@ class Controller(QObject):
         elif reply.error in ('context_changed', 'no_focus'):
             self.finish('输入位置已变化，已取消听写')
         elif self._clear_preedit():
+            logging.warning('Weasel inline fallback (%s, app=%s)', reply.error, getattr(self, 'hud_app_name', ''))
             self.native_target = None
             self.native_inline = False
             self.hud_badge = '听写 · ' + self.hud_app_name
