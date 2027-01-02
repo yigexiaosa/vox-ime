@@ -1,6 +1,7 @@
 import json
 import os
 import tempfile
+import time
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
@@ -235,7 +236,15 @@ def atomic_write_json(path: Path, data):
         temp = Path(file.name)
     try:
         temp.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + '\n', encoding='utf-8')
-        os.replace(temp, path)
+        # Windows scanners and file watchers can briefly lock the target during atomic replace.
+        for delay in (0.01, 0.02, 0.04, 0.08, 0.12, 0.15, None):
+            try:
+                os.replace(temp, path)
+                break
+            except PermissionError:
+                if delay is None:
+                    raise
+                time.sleep(delay)
     finally:
         temp.unlink(missing_ok=True)
 

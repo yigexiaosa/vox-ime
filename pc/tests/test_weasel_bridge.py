@@ -309,6 +309,9 @@ def controller(bridge, tmp_path):
     control._reset_native()
     yield control
     control.inline_timer.stop()
+    control.config_timer.stop()
+    if watched := control.config_watcher.files() + control.config_watcher.directories():
+        control.config_watcher.removePaths(watched)
     assert app is not None
 
 
@@ -563,9 +566,10 @@ def tray(monkeypatch):
 
 
 def tray_frame(tray, steps=0):
+    from PySide6.QtCore import QSize
     for _ in range(steps):
         tray._anim_timer.timeout.emit()
-    return tray.icon().pixmap(64, 64).toImage()
+    return tray.icon().pixmap(QSize(64, 64), 1.0).toImage()
 
 
 def test_tray_waveform_and_spinner(tray):

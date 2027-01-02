@@ -28,6 +28,23 @@ def test_schema_and_templates():
     assert not any(secrets.asr.values()) and not any(secrets.llm.values())
 
 
+def test_atomic_write_retries_transient_permission_error(tmp_path, monkeypatch):
+    real_replace = store.os.replace
+    attempts = []
+
+    def flaky_replace(src, dst):
+        attempts.append((src, dst))
+        if len(attempts) < 3:
+            raise PermissionError('temporarily locked')
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(store.os, 'replace', flaky_replace)
+    monkeypatch.setattr(store.time, 'sleep', lambda _: None)
+    target = tmp_path / 'config.json'
+    store.atomic_write_json(target, {'ok': True})
+    assert len(attempts) == 3 and json.loads(target.read_text('utf-8')) == {'ok': True}
+
+
 def test_migration_and_persistence(tmp_path):
     env = tmp_path / '.env'
     env.write_text('VOICE_ROUTE=direct\nLLM_MODEL=custom\nLLM_API_KEY=private-llm\nDASHSCOPE_API_KEY=private-asr\n'
