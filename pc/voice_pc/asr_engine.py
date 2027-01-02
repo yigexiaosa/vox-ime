@@ -5,7 +5,8 @@ from pathlib import Path
 import numpy as np
 import sherpa_onnx
 
-from .config import OFFLINE
+from .config import OFFLINE, ROOT
+from .config_store import LocalAsrConfig
 
 
 def model_path(directory, *patterns):
@@ -19,11 +20,14 @@ def model_path(directory, *patterns):
 class OfflineAsrEngine:
     model_name = 'sense-voice'
 
-    def __init__(self, provider='auto'):
+    def __init__(self, provider='auto', *, local_config=None):
+        config = local_config or LocalAsrConfig(provider=provider)
+        provider = config.provider
+        directory = ROOT / config.model_dir if config.model_dir else OFFLINE
         self.lock = threading.Lock()
-        self.options = dict(model=model_path(OFFLINE, 'model.int8.onnx', 'model.onnx'),
-                            tokens=model_path(OFFLINE, 'tokens.txt'), num_threads=4,
-                            language='auto', use_itn=True)
+        self.options = dict(model=model_path(directory, 'model.int8.onnx', 'model.onnx'),
+                            tokens=model_path(directory, 'tokens.txt'), num_threads=config.num_threads,
+                            language=config.language, use_itn=config.use_itn)
         self.provider = 'cpu'
         if provider != 'cpu':
             # CPU wheels silently accept provider='cuda' and run on CPU.

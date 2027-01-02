@@ -21,6 +21,7 @@ final class WebDavClient {
         return thread;
     });
     private final URI origin;
+    private final String basePath;
     private final String auth;
 
     private static boolean isPrivateTunnelHost(String host) {
@@ -55,6 +56,28 @@ final class WebDavClient {
         return uri;
     }
 
+    static URI validateServiceBase(String address) {
+        URI uri = URI.create(address.trim());
+        String host = uri.getHost();
+        boolean tunnel = isPrivateTunnelHost(host);
+        String rawPath = uri.getRawPath() == null ? "" : uri.getRawPath();
+        if (host == null || uri.getUserInfo() != null || uri.getQuery() != null || uri.getFragment() != null
+                || uri.getPort() > 65535 || uri.getPort() == 0
+                || !rawPath.matches("(?:/[a-zA-Z0-9._-]+)*/?")
+                || !("https".equalsIgnoreCase(uri.getScheme()) || (tunnel && "http".equalsIgnoreCase(uri.getScheme())))) {
+            throw new IllegalArgumentException("Invalid service base URL");
+        }
+        return uri;
+    }
+
+    static WebDavClient bearerService(String address, String token) {
+        URI uri = validateServiceBase(address);
+        if (token != null && !token.isEmpty() && !token.matches("[!-~]+")) throw new IllegalArgumentException();
+        String path = uri.getRawPath() == null ? "" : uri.getRawPath().replaceAll("/+$", "");
+        String header = (token == null || token.isEmpty()) ? "" : "Bearer " + token;
+        return new WebDavClient(uri, path, header);
+    }
+
     static WebDavClient bearerHttps(String address, String token) {
         validateHttpsOrigin(address);
         return bearer(address, token);
@@ -63,17 +86,31 @@ final class WebDavClient {
     static WebDavClient basic(String address, String user, String password) {
         if (user.isEmpty() || user.contains(":") || password.isEmpty()) throw new IllegalArgumentException();
         String encoded = Base64.getEncoder().encodeToString((user + ":" + password).getBytes(UTF_8));
-        return new WebDavClient(validateOrigin(address), "Basic " + encoded);
+        return new WebDavClient(validateOrigin(address), "", "Basic " + encoded);
     }
 
     static WebDavClient bearer(String address, String token) {
         if (!token.matches("[!-~]+")) throw new IllegalArgumentException();
-        return new WebDavClient(validateOrigin(address), "Bearer " + token);
+        return new WebDavClient(validateOrigin(address), "", "Bearer " + token);
     }
 
     WebDavClient(URI origin, String auth) {
+        this(origin, "", auth);
+    }
+
+    WebDavClient(URI origin, String basePath, String auth) {
         this.origin = origin;
+        this.basePath = basePath == null ? "" : basePath.replaceAll("/+$", "");
         this.auth = auth;
+    }
+
+    private String resolvePath(String rawPath) {
+        if (basePath.isEmpty()) return rawPath;
+        if (rawPath.equals(basePath) || rawPath.startsWith(basePath + "/")) return rawPath;
+        if (basePath.endsWith("/v1") && rawPath.startsWith("/v1/")) {
+            return basePath + rawPath.substring(3);
+        }
+        return basePath + rawPath;
     }
 
     static final class HttpFailure extends IOException {
@@ -95,6 +132,11 @@ final class WebDavClient {
     }
     List<Child> children(String path) throws IOException {
         return parsePropfindChildren(new String(request("PROPFIND", path, null, 207), UTF_8), path);
+    }
+    long probe() throws IOException {
+        long start = System.nanoTime();
+        exchange("PROPFIND", "/", null, null, 4000, 6000, 8, false, 200, 204, 207);
+        return Math.max(1L, (System.nanoTime() - start) / 1_000_000L);
     }
 
     static List<Child> parsePropfindChildren(String xml, String basePath) throws IOException {
@@ -152,6 +194,7 @@ final class WebDavClient {
     private HttpResponse exchange(String method, String path, String contentType, byte[] body,
                                   int connectTimeoutMs, int readTimeoutMs, int deadlineSec, boolean encodePath,
                                   int... accepted) throws IOException {
+        if (!encodePath) path = resolvePath(path);
         if (!method.matches("[A-Z]+") || !path.startsWith("/") || (!encodePath && !path.matches("/[a-zA-Z0-9/._-]*"))
                 || (body != null && !contentType.matches("[ -~]+"))) throw new IOException("Invalid request");
         if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();

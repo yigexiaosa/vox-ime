@@ -1,7 +1,7 @@
 <resources>
-    <string name="app_name">跨端输入伴侣</string>
-    <string name="voice_ime_label">跨端输入语音</string>
+    <string name="app_name">VoxIME</string>
+    <string name="voice_ime_label">VoxIME 语音</string>
     <string name="voice_subtype_label">中文语音</string>
-    <string name="screen_context_service_label">跨端输入伴侣 · 语音读屏</string>
-    <string name="screen_context_service_desc">仅在开启读屏模式并开始语音输入时，读取当前窗口文字或截取一帧在本机识别。截图不保存、不上传。过滤后的文字和术语可能随语音发送给中枢及云端服务以辅助纠错。可在伴侣中选择仅词库以停止读屏。</string>
+    <string name="screen_context_service_label">VoxIME · 语音读屏</string>
+    <string name="screen_context_service_desc">仅在开启读屏模式并开始语音输入时，读取当前窗口文字或截取一帧在本机识别。截图不保存、不上传。过滤后的文字和术语可能随语音发送给已配置的云端校对服务以辅助纠错。可在设置中选择仅词库以停止读屏。</string>
 </resources>

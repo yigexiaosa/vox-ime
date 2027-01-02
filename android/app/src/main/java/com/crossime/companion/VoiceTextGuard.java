@@ -42,11 +42,30 @@ final class VoiceTextGuard {
     static String applyPunctuationStyle(String text, String app) {
         return isChatApp(app) && text.endsWith("。") ? text.substring(0, text.length() - 1) : text;
     }
+    static String applyCorrections(String text, Map<String, String> corrections) {
+        if (text == null || text.isEmpty() || corrections == null || corrections.isEmpty()) return text;
+        List<Map.Entry<String, String>> entries = new ArrayList<>(corrections.entrySet());
+        entries.sort((a, b) -> Integer.compare(b.getKey().length(), a.getKey().length()));
+        String result = text;
+        for (Map.Entry<String, String> entry : entries) {
+            String key = entry.getKey();
+            if (key != null && !key.isEmpty()) {
+                result = result.replace(key, entry.getValue() == null ? "" : entry.getValue());
+            }
+        }
+        return result;
+    }
     static String chooseTier(String text, String mode, VoiceContext context, int directMaxUnits) {
+        return chooseTier(text, mode, context, directMaxUnits, 13, 41);
+    }
+    static String chooseTier(String text, String mode, VoiceContext context, int directMaxUnits,
+                             int mediumMinUnits, int restructureMinUnits) {
         if (mode.equals("raw") || mode.equals("rewrite")) return mode;
         int count = units(text);
-        if (CORRECTION.matcher(text).find() || count > 40) return "restructure";
-        if (FILLER.matcher(text).find() || count > 12) return "medium";
+        int restructureMin = Math.max(2, restructureMinUnits);
+        int mediumMin = Math.max(1, Math.min(mediumMinUnits, restructureMin - 1));
+        if (CORRECTION.matcher(text).find() || count >= restructureMin) return "restructure";
+        if (FILLER.matcher(text).find() || count >= mediumMin) return "medium";
         int clauses = 0;
         for (String part : text.split("[，,。！？!?；;：:\n]+")) if (!part.trim().isEmpty()) clauses++;
         if (count > 0 && count <= directMaxUnits && clauses <= 2 && context.selectedText.isEmpty()

@@ -8,12 +8,13 @@ from unittest.mock import Mock
 import httpx
 import pytest
 import win32con
-from PySide6.QtCore import QObject, QSettings
+from PySide6.QtCore import QObject
 from PySide6.QtWidgets import QApplication
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from voice_pc import clipboard_sync as sync, main
 from voice_pc.config import Settings
+from voice_pc.config_store import save_config_bundle
 from voice_pc.hud import TrayController
 
 
@@ -222,7 +223,9 @@ def test_controller_no_echo_or_overwrite(monkeypatch, settings, tmp_path):
     controller.clipboard_sync = Mock(configured=True)
     controller.clipboard_blocked_apps = set()
     controller.clipboard_timer = Mock()
-    controller.prefs = QSettings(str(tmp_path / 'prefs.ini'), QSettings.IniFormat)
+    controller.root = tmp_path
+    controller.dialog = controller.pending_settings = None
+    controller._watch_settings()
     seq = 10
     write = Mock(return_value=11)
     monkeypatch.setattr(main, 'current_sequence_number', lambda: seq)
@@ -240,20 +243,21 @@ def test_controller_no_echo_or_overwrite(monkeypatch, settings, tmp_path):
     controller.set_clipboard_sync_enabled(False)
     controller._apply_remote_clipboard('关闭后')
     write.assert_called_once_with('手机文字')
-    assert not controller.prefs.value('clipboard_sync_enabled', True, type=bool)
+    assert not Settings(root=tmp_path).clipboard_sync_enabled
 
 
-def test_tray_toggle(monkeypatch):
+def test_settings_toggle_clipboard_sync(tmp_path, monkeypatch):
+    from voice_pc import settings_dialog as ui
     app = QApplication.instance() or QApplication([])
-    monkeypatch.setattr('voice_pc.hud.input_devices', lambda: [])
-    changes = []
-    tray = TrayController(Mock(), Mock(), Mock(), app.quit, clipboard_sync=True,
-                          on_toggle_clipboard_sync=changes.append)
+    monkeypatch.setattr(ui, 'input_devices', lambda: [])
+    dialog = ui.SettingsDialog(tmp_path, lambda cfg, sec, *, save: save_config_bundle(tmp_path, cfg, sec), Mock())
     try:
-        action = next(item for item in tray.menu.actions() if item.text() == '剪贴板文字同步')
-        assert action.isCheckable() and action.isChecked()
-        action.trigger()
-        action.trigger()
-        assert changes == [False, True]
+        toggle = dialog.fields['sync.clipboard_sync_enabled']
+        assert not toggle.isChecked()
+        toggle.click()
+        dialog.save()
+        assert Settings(root=tmp_path).clipboard_sync_enabled is True
     finally:
-        tray.hide()
+        dialog.close()
+        dialog.deleteLater()
+        app.processEvents()

@@ -12,6 +12,7 @@ class Hotkeys:
                         'f8': keyboard.Key.f8, 'caps_lock': keyboard.Key.caps_lock,
                         'mouse_x2': mouse.Button.x2}[settings.hotkey]
         self.mode = settings.hotkey_mode
+        self.min_hold_sec = settings.app.input.min_hold_sec
         self.release_debounce_sec = settings.release_debounce_ms / 1000
         self._lock = Lock()
         self._stop_timer = None
@@ -95,7 +96,7 @@ class Hotkeys:
                 elif self.started is None:
                     self.started = monotonic()
                     action = 'start'
-                elif self.mode == 'toggle' and monotonic() - self.started >= 0.25:
+                elif self.mode == 'toggle' and monotonic() - self.started >= self.min_hold_sec:
                     self.started = None
                     action = 'stop'
         if action:
@@ -116,7 +117,7 @@ class Hotkeys:
             return None
         duration = monotonic() - self.started
         self._cancel_timer()
-        if duration < 0.25:
+        if duration < self.min_hold_sec:
             self.started = None
             return 'cancel'
         if self.release_debounce_sec > 0:

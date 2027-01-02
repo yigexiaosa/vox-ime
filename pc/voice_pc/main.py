@@ -1,6 +1,7 @@
 import logging
 import os
 import sys
+from pathlib import Path
 from concurrent.futures import Future, ThreadPoolExecutor
 from logging.handlers import RotatingFileHandler
 from queue import Empty, Queue
@@ -8,20 +9,22 @@ from threading import Event, Lock, Thread
 from time import monotonic
 
 import pywintypes
-from PySide6.QtCore import QFileSystemWatcher, QObject, QSettings, QTimer, Signal, Slot
+from PySide6.QtCore import QFileSystemWatcher, QObject, QTimer, Signal, Slot
 from PySide6.QtWidgets import QApplication
 
 from .asr_engine import OfflineAsrEngine
 from .asr_server import start_worker
-from .audio_capture import AudioCapture
+from .audio_capture import AudioCapture, input_devices
 from .clipboard_sync import (ClipboardSync, blocked_app_set, current_sequence_number,
                              read_local_syncable_text, write_local_text)
 from .config import ROOT, Settings
+from .config_store import (RuntimeState, error_message, load_config_bundle, load_runtime_state,
+                           save_config_bundle, save_runtime_state)
 from .context_reader import foreground, read_session_context
 from .direct_client import DirectClient
 from .hotkey import Hotkeys
 from .hub_client import HubClient, encode_audio, ensure_hotwords_file, parse_hotwords
-from .hud import REFINING_FRAMES, Hud, TrayController
+from .hud import REFINING_FRAMES, Hud, TrayController, render_tray_icon
 from .injector import Injector
 from .live_asr import LiveAsrSession
 from .screen_ocr import ScreenOcrEngine
@@ -39,9 +42,36 @@ def has_selection(context):
     return bool(context.selected_text.strip(' \t\r\n\u200b\u2060\ufeff\ufffc'))
 
 
+def signal_ready(ready_file):
+    if ready_file:
+        try:
+            Path(ready_file).touch()
+        except OSError:
+            logging.warning('无法写入启动就绪信号')
+
+
+def serve_asr(settings):
+    return settings.app.local_asr_server.enabled or (settings.voice_route == 'hub' and bool(settings.pc_asr_auth_token))
+
+
+def set_autostart(enabled):
+    from win32com.client import Dispatch
+    shell = Dispatch('WScript.Shell')
+    path = Path(shell.SpecialFolders('Startup')) / 'VoxIME.lnk'
+    if not enabled:
+        path.unlink(missing_ok=True)
+        return
+    shortcut = shell.CreateShortcut(str(path))
+    shortcut.TargetPath = str(Path(sys.executable).with_name('pythonw.exe'))
+    shortcut.WorkingDirectory = str(ROOT)
+    shortcut.Arguments = '-m voice_pc.main'
+    shortcut.Save()
+
+
 class Controller(QObject):
     action = Signal(str)
     event = Signal(int, str, object)
+    pipeline_stage = Signal(object)
     refreshed = Signal(str, list, bool)
     level = Signal(float)
     remote_clipboard = Signal(str)
@@ -50,19 +80,22 @@ class Controller(QObject):
     def __init__(self, app, *, debug=False):
         super().__init__()
         self.debug = debug
-        self.settings = Settings()
+        self.root = ROOT
+        self.settings = Settings(root=self.root)
+        self.pending_settings = None
+        self.dialog = None
+        self.last_pipeline_stage = None
+        self._watch_settings()
         self.hotwords_path = ROOT / 'hotwords.txt'
         self._last_synced_terms = None
         self._hotwords_lock = Lock()
         self._watch_hotwords()
-        self.prefs = QSettings('VoxIME', 'VoicePC')
-        self.hide_native_hud = self._load_hide_hud()
-        self.clipboard_sync_enabled = self.prefs.value('clipboard_sync_enabled',
-                                                       self.settings.clipboard_sync_enabled, type=bool)
+        self.hide_native_hud = self.settings.hide_native_hud
+        self.clipboard_sync_enabled = self.settings.clipboard_sync_enabled
         self.pool = ThreadPoolExecutor(max_workers=4)
         self.hub = HubClient(self.settings)
         self.direct = DirectClient(self.settings)
-        self.offline = OfflineAsrEngine(self.settings.asr_provider)
+        self.offline = OfflineAsrEngine(local_config=self.settings.app.asr.local)
         self.ocr = ScreenOcrEngine(self.settings)
         self.bridge = WeaselBridgeClient(enabled=self.settings.weasel_native_bridge)
         self.bridge.start()
@@ -77,16 +110,13 @@ class Controller(QObject):
         self.cancelled = Event()
         self.audio = AudioCapture(self.settings, self.chunk, self.level.emit)
         self.tray = TrayController(lambda: self.refresh(True), self.copy, self.select_mic, app.quit,
+                                   open_settings=self.open_settings,
                                    hide_hud=self.hide_native_hud, on_toggle_hud=self.set_hide_native_hud,
                                    edit_hotwords=self.edit_hotwords, clipboard_sync=self.clipboard_sync_enabled,
-                                   on_toggle_clipboard_sync=self.set_clipboard_sync_enabled)
+                                   on_toggle_clipboard_sync=self.set_clipboard_sync_enabled,
+                                   on_icon_changed=self._sync_window_icon)
         self.clipboard_state.connect(self._save_clipboard_state)
-        self.clipboard_sync = ClipboardSync(
-            self.settings, self.remote_clipboard.emit, debug=self.debug,
-            last_etag=self.prefs.value('clipboard_sync_etag', '', type=str) or None,
-            last_hash=self.prefs.value('clipboard_sync_hash', '', type=str) or None,
-            on_state_change=self.clipboard_state.emit,
-        )
+        self.clipboard_sync = self._new_clipboard_sync(load_runtime_state(self.root))
         self.clipboard_blocked_apps = blocked_app_set(self.settings)
         self.remote_clipboard.connect(self._apply_remote_clipboard)
         self._last_clipboard_seq = current_sequence_number()
@@ -96,26 +126,190 @@ class Controller(QObject):
         self.clipboard_sync.start(enabled=self.clipboard_sync_enabled)
         self.action.connect(self.handle)
         self.event.connect(self.update)
+        self.pipeline_stage.connect(self._on_pipeline_stage)
         self.level.connect(self.set_level)
         self.refreshed.connect(self.show_status)
         self.keys = Hotkeys(self.settings, self.action.emit)
-        self.server = start_worker(self.offline, self.settings)
+        self.server = start_worker(self.offline, self.settings) if serve_asr(self.settings) else None
         self.keys.start()
-        self.select_mic(self.audio.device)
+        self._open_microphone(self.audio.device)
         self.refresh()
         app.aboutToQuit.connect(self.close)
         if self.settings.screen_ocr_enabled:
             self.pool.submit(self.ocr.warmup)
 
+    def _new_clipboard_sync(self, state):
+        return ClipboardSync(self.settings, self.remote_clipboard.emit, debug=self.debug,
+                             last_etag=state.clipboard_sync_etag or None,
+                             last_hash=state.clipboard_sync_hash or None,
+                             on_state_change=self.clipboard_state.emit)
+
     @Slot(str, str)
     def _save_clipboard_state(self, etag, digest):
-        self.prefs.setValue('clipboard_sync_etag', etag)
-        self.prefs.setValue('clipboard_sync_hash', digest)
+        try:
+            save_runtime_state(self.root, RuntimeState(clipboard_sync_etag=etag, clipboard_sync_hash=digest))
+        except OSError:
+            logging.warning('无法保存剪贴板同步状态')
+
+    def _sync_window_icon(self, icon):
+        if dialog := self._visible_dialog():
+            dialog.setWindowIcon(icon)
+
+    @Slot()
+    def open_settings(self):
+        from .settings_dialog import SettingsDialog
+        if self.dialog is None:
+            self.dialog = SettingsDialog(self.root, self.apply_settings, self.edit_hotwords,
+                                         refresh_hotwords=lambda: self.refresh(True))
+        if not self.dialog.isVisible():
+            self.dialog.reload()
+        if self.last_pipeline_stage is not None:
+            self.dialog.on_pipeline_stage(self.last_pipeline_stage)
+        self.dialog.setWindowIcon(self.tray._current_icon)
+        if self.dialog.isMinimized():
+            self.dialog.showNormal()
+        else:
+            self.dialog.show()
+        self.dialog.raise_()
+        self.dialog.activateWindow()
+
+    def _revision(self):
+        revision = []
+        for path in self.config_paths:
+            try:
+                stat = path.stat()
+                revision.append((stat.st_mtime_ns, stat.st_size))
+            except OSError:
+                revision.append(None)
+        return tuple(revision)
+
+    def _watch_settings(self):
+        self.config_paths = (self.root / 'config.json', self.root / 'secrets.json')
+        self.config_revision = self._revision()
+        self.config_timer = QTimer(self, singleShot=True, interval=350)
+        self.config_timer.timeout.connect(self.reload_settings_from_disk)
+        self.config_watcher = QFileSystemWatcher(self)
+        self.config_watcher.fileChanged.connect(self._schedule_settings)
+        self.config_watcher.directoryChanged.connect(self._schedule_settings)
+        self.config_watcher.addPath(str(self.root))
+        self._watch_config_files()
+
+    def _watch_config_files(self):
+        for path in self.config_paths:
+            if path.is_file() and str(path) not in self.config_watcher.files():
+                self.config_watcher.addPath(str(path))
+
+    def _schedule_settings(self):
+        self._watch_config_files()
+        if self._revision() != self.config_revision:
+            self.config_timer.start()
+
+    def reload_settings_from_disk(self):
+        self._watch_config_files()
+        try:
+            revision = self._revision()
+            if None in revision:
+                raise FileNotFoundError
+            app, secrets = load_config_bundle(self.root)
+            self.apply_settings(app, secrets, save=False)
+            self.config_revision = revision
+        except (OSError, ValueError) as error:
+            self.tray.showMessage('配置未应用，保留上次设置', error_message(error))
+
+    def apply_settings(self, app_config, app_secrets, *, save=True):
+        if save:
+            if self._revision() != self.config_revision:
+                raise ValueError('配置文件已改变')
+            save_config_bundle(self.root, app_config, app_secrets)
+            self.config_revision = self._revision()
+            self._watch_config_files()
+        updated = Settings(app=app_config, secrets=app_secrets)
+        if not save and self.dialog is not None and self.dialog.isVisible():
+            self.dialog.external_update(updated)
+        if self.state != 'idle':
+            self.pending_settings = updated
+            return '已保存，本次听写结束后应用'
+        self.pending_settings = None
+        return self._activate_settings(updated)
+
+    def _activate_settings(self, updated):
+        previous = self.settings
+        if previous.app == updated.app and previous.secrets == updated.secrets:
+            return '已保存'
+        old, new = previous.app, updated.app
+        restart = (old.asr.local != new.asr.local or old.local_asr_server != new.local_asr_server
+                   or serve_asr(previous) != serve_asr(updated) or previous.pc_asr_auth_token != updated.pc_asr_auth_token)
+        if old.ui.autostart != new.ui.autostart:
+            try:
+                set_autostart(new.ui.autostart)
+            except (OSError, pywintypes.com_error):
+                self.tray.showMessage('登录启动', '无法更新启动快捷方式，请检查权限')
+        self.settings = updated
+        self.direct.settings = updated
+        if (old.sync.hub_url, previous.hub_auth_token) != (new.sync.hub_url, updated.hub_auth_token):
+            previous_hub, self.hub = self.hub, HubClient(updated)
+            self.pool.submit(previous_hub.close)
+            self._last_synced_terms = None
+        if old.input != new.input:
+            if (old.input.mic_device, old.input.pre_roll_ms) != (new.input.mic_device, new.input.pre_roll_ms):
+                self.audio.close()
+                self.audio = AudioCapture(updated, self.chunk, self.level.emit)
+                self._open_microphone(self.audio.device)
+            if old.input.weasel_native_bridge != new.input.weasel_native_bridge:
+                self.bridge.close()
+                self.bridge = WeaselBridgeClient(enabled=updated.weasel_native_bridge)
+                self.bridge.start()
+                self.injector.bridge = self.bridge
+            self.keys.stop()
+            self.keys = Hotkeys(updated, self.action.emit)
+            self.keys.start()
+        if old.ocr != new.ocr:
+            self.pool.submit(self.ocr.close)
+            self.ocr = ScreenOcrEngine(updated)
+            if updated.screen_ocr_enabled:
+                self.pool.submit(self.ocr.warmup)
+        self.clipboard_blocked_apps = blocked_app_set(updated)
+        if old.sync != new.sync or previous.webdav_password != updated.webdav_password:
+            self.clipboard_sync.stop()
+            if (old.sync.webdav_url, old.sync.webdav_user) != (new.sync.webdav_url, new.sync.webdav_user):
+                self._save_clipboard_state('', '')
+            self.clipboard_sync = self._new_clipboard_sync(load_runtime_state(self.root))
+            self.clipboard_sync_enabled = updated.clipboard_sync_enabled
+            self._last_clipboard_seq = current_sequence_number()
+            self.clipboard_sync.start(enabled=self.clipboard_sync_enabled)
+        self.hide_native_hud = updated.hide_native_hud
+        self.tray.update_choices(self.hide_native_hud, self.clipboard_sync_enabled, self.audio.device)
+        self.refresh()
+        if restart:
+            self.tray.showMessage('配置已保存', '本地模型或监听服务的变更需重启客户端')
+            return '本地模型或监听服务需重启生效'
+        return '已保存并应用'
+
+    def _persist_choice(self, group, name, value):
+        source = self.pending_settings or self.settings
+        config = source.app.model_copy(deep=True)
+        setattr(getattr(config, group), name, value)
+        try:
+            if self._revision() != self.config_revision:
+                raise ValueError
+            save_config_bundle(self.root, config, source.secrets)
+            self.config_revision = self._revision()
+            self._watch_config_files()
+        except (ValueError, OSError):
+            self.tray.showMessage('设置未保存', '请先检查配置文件是否已被修改')
+            self.tray.update_choices(self.hide_native_hud, self.clipboard_sync_enabled, self.audio.device)
+            return False
+        setattr(getattr(self.settings.app, group), name, value)
+        source.app = config
+        if self.dialog is not None and self.dialog.isVisible():
+            self.dialog.external_update(source)
+        return True
 
     @Slot(bool)
     def set_clipboard_sync_enabled(self, enabled):
+        if not self._persist_choice('sync', 'clipboard_sync_enabled', enabled):
+            return
         self.clipboard_sync_enabled = enabled
-        self.prefs.setValue('clipboard_sync_enabled', enabled)
         self.clipboard_timer.stop()
         self._last_clipboard_seq = current_sequence_number()
         self.clipboard_sync.set_enabled(enabled)
@@ -141,13 +335,11 @@ class Controller(QObject):
             if self.debug:
                 logging.info('[剪贴板] 写入失败 (%s)', type(error).__name__)
 
-    def _load_hide_hud(self):
-        return self.prefs.value('hide_native_hud', self.settings.hide_native_hud, type=bool)
-
     @Slot(bool)
     def set_hide_native_hud(self, hidden):
+        if not self._persist_choice('ui', 'hide_native_hud', hidden):
+            return
         self.hide_native_hud = hidden
-        self.prefs.setValue('hide_native_hud', hidden)
         if not self.native_target:
             return
         if hidden:
@@ -175,22 +367,48 @@ class Controller(QObject):
         if not self.native_inline and self.native_draft:
             self.hud.preview(self.native_draft)
 
+    def _visible_dialog(self):
+        dialog = getattr(self, 'dialog', None)
+        return dialog if dialog is not None and dialog.isVisible() else None
+
+    @Slot(object)
+    def _on_pipeline_stage(self, payload):
+        if dialog := self._visible_dialog():
+            dialog.on_pipeline_stage(payload)
+
+    def _emit_stage(self, payload):
+        if isinstance(payload, dict) and payload.get('stage') == 'done':
+            self.last_pipeline_stage = payload
+        if getattr(self, 'dialog', None) is not None:
+            signal = getattr(self, 'pipeline_stage', None)
+            if signal is not None:
+                signal.emit(payload)
+
     @Slot(float)
     def set_level(self, rms):
         if self.state == 'recording':
             self.hud.level.setValue(min(100, int(rms * 550)))
             self.tray.set_level(rms)
+            if dialog := self._visible_dialog():
+                dialog.on_audio_level(rms)
 
     def select_mic(self, device):
         if self.state != 'idle':
+            self.tray.update_choices(self.hide_native_hud, self.clipboard_sync_enabled, self.audio.device)
             return
+        name = dict(input_devices()).get(device, '')
+        if self._persist_choice('input', 'mic_device', name):
+            self._open_microphone(device)
+
+    def _open_microphone(self, device):
         try:
             self.audio.open(device)
         except Exception as error:
             self.tray.set_health('mic', 'error')
-            self.tray.showMessage('麦克风不可用，请从托盘重新选择', str(error))
+            self.tray.showMessage('麦克风不可用，请打开设置 → 输入重新选择', str(error))
         else:
             self.tray.set_health('mic', None)
+            self.tray.update_choices(self.hide_native_hud, self.clipboard_sync_enabled, device)
 
     def copy(self, refined):
         text = self.injector.last_refined_text if refined else self.injector.last_raw_text
@@ -335,7 +553,7 @@ class Controller(QObject):
         if command == 'start' and self.state == 'idle':
             if not self.audio.stream or not self.audio.stream.active:
                 self.tray.set_health('mic', 'error')
-                self.tray.showMessage('语音输入', '请先从托盘选择可用麦克风')
+                self.tray.showMessage('语音输入', '请打开设置 → 输入选择可用麦克风')
                 return
             self._reset_native()
             self.number += 1
@@ -357,6 +575,8 @@ class Controller(QObject):
                 self.hud.position_near(self.hud_position)
             else:
                 self.hud.show_at(self.hud_position)
+            if dialog := self._visible_dialog():
+                dialog.on_pipeline_recording()
             self.pool.submit(self.recognize, self.number, self.queue, self.cancelled, target, floor_db)
         elif command == 'stop' and self.state == 'recording':
             self.state = 'refining'
@@ -365,6 +585,8 @@ class Controller(QObject):
             self.hud.refining = True
             self.tray.set_activity(self.state)
             self._start_inline_indicator()
+            if dialog := self._visible_dialog():
+                dialog.on_pipeline_refining()
         elif command == 'cancel' and self.state != 'idle':
             self.finish()
         elif command == 'undo' and self.state == 'idle':
@@ -405,7 +627,9 @@ class Controller(QObject):
                 return
             notify('context', context)
             ocr_future = self.pool.submit(scan_screen) if self.settings.screen_ocr_enabled else None
-            session = LiveAsrSession(self.offline.transcribe, periodic_sec=0.6, initial_floor_db=floor_db)
+            options = self.settings.app.input
+            ocr_wait = self.settings.app.ocr.wait_timeout_ms / 1000
+            session = LiveAsrSession(self.offline.transcribe, initial_floor_db=floor_db, **options.live_asr.model_dump())
             stopping = Event()
             finished = Event()
             cloud_ready = Event()
@@ -427,6 +651,8 @@ class Controller(QObject):
                     if text != draft:
                         draft = text
                         notify('preview', text)
+                        if stage == 1:
+                            self._emit_stage({'stage': 'draft', 'text': text})
 
             def stop_local():
                 return cancelled.is_set() or cloud_ready.is_set()
@@ -457,8 +683,8 @@ class Controller(QObject):
                     chunks = batch[:-1] if stop_seen else batch
                     should_preview = False
                     for part in chunks:
-                        if session.total_samples + len(part) > 120 * 16000:
-                            notify('error', '单次听写限时两分钟，请分段录入')
+                        if session.total_samples + len(part) > options.max_record_sec * 16000:
+                            notify('error', f'单次听写限时 {options.max_record_sec} 秒，请分段录入')
                             return
                         should_preview |= session.append(part)
                     if stop_seen:
@@ -538,7 +764,7 @@ class Controller(QObject):
                     screen_text, screen_terms, ocr_summary = capture.result(timeout=timeout)
                 except TimeoutError:
                     capture.cancel()
-                    ocr_summary = '超时(>350ms)'
+                    ocr_summary = f'超时(>{ocr_wait * 1000:g}ms)'
                 except Exception as error:
                     ocr_summary = f'失败({type(error).__name__})'
                 if screen_text:
@@ -547,43 +773,58 @@ class Controller(QObject):
                     payload['screen_terms'] = screen_terms
 
             start = monotonic()
+            asr_ms = None
+            llm_ms = None
+            local_draft_snapshot = ''
             if audio and not self._uses_hub() and self._voice_route() != 'local' and direct and direct.asr_configured:
                 if ocr_future is not None and ocr_future.done():
                     collect_ocr(0)
                 hotwords = self._read_hotwords() or []
+                asr_start = monotonic()
                 asr_text, asr_source = direct.transcribe(audio, hotwords, screen_terms)
+                asr_ms = (monotonic() - asr_start) * 1000
                 if cancelled.is_set():
                     return
+                with preview_lock:
+                    local_draft_snapshot = draft
                 mode = 'rewrite' if has_selection(context) else 'dictation'
                 if asr_text:
                     cloud_ready.set()
+                    self._emit_stage({'stage': 'asr', 'text': asr_text, 'ms': asr_ms, 'source': asr_source})
                     if mode == 'dictation' and direct.will_refine(asr_text, mode, payload):
                         emit_preview(asr_text, stage=2)
                 else:
                     asr_text = local_future.result() or raw
+                    local_draft_snapshot = local_draft_snapshot or asr_text
                 if cancelled.is_set():
                     return
                 if not asr_text:
                     notify('error', '没听清，请再说一次')
                     return
-                collect_ocr(max(0.0, 0.35 - (monotonic() - released_at)))
+                collect_ocr(max(0.0, ocr_wait - (monotonic() - released_at)))
                 if cancelled.is_set():
                     return
+                llm_start = monotonic()
                 text, status, tier = direct.refine(asr_text, mode, payload, hotwords)
+                llm_ms = (monotonic() - llm_start) * 1000
                 result = {'text': text, 'asr_text': asr_text, 'asr_source': asr_source, 'llm_status': status,
                           'polish_tier': tier, 'route_used': 'direct', 'mode': mode}
             else:
-                collect_ocr(0.35)
+                collect_ocr(ocr_wait)
                 if cancelled.is_set():
                     return
                 submitted_draft = raw if audio else draft
+                local_draft_snapshot = submitted_draft
+                finalize_start = monotonic()
                 result = self._finalize_voice(submitted_draft, '' if audio else raw, payload, audio)
+                llm_ms = (monotonic() - finalize_start) * 1000
                 rewrite_failed = has_selection(context) and result.get('llm_status') == 'fallback'
                 if local_future is not None and (
                         (not result.get('text') and not rewrite_failed)
                         or result.get('asr_source') in ('local_offline', 'draft_fallback')
                         or result.get('llm_status') == 'offline'):
                     raw = local_future.result() or submitted_draft
+                    local_draft_snapshot = raw
                     if cancelled.is_set():
                         return
                     if raw != submitted_draft:
@@ -599,6 +840,16 @@ class Controller(QObject):
                 return
             undo_raw = result.get('asr_text') or (
                 local_future.result() if local_future is not None and local_future.done() else raw)
+            self._emit_stage({
+                'stage': 'done',
+                'draft': local_draft_snapshot or raw,
+                'asr': undo_raw,
+                'final': result.get('text', ''),
+                'asr_ms': asr_ms,
+                'llm_ms': llm_ms,
+                'asr_source': result.get('asr_source', ''),
+                'llm_status': result.get('llm_status', ''),
+            })
             if self.debug and not cancelled.is_set():
                 mode = ('原生' if context.native_bridge else '') + ('改写' if has_selection(context) else '听写')
                 floor = f'{floor_db:.0f}dB' if floor_db is not None else '未知'
@@ -709,8 +960,13 @@ class Controller(QObject):
         self.number += 1
         if message:
             self.hud.message(message)
+            if dialog := self._visible_dialog():
+                dialog.on_pipeline_idle()
         else:
             self.hud.hide()
+        if pending := getattr(self, 'pending_settings', None):
+            self.pending_settings = None
+            self._activate_settings(pending)
 
     @Slot(int, str, object)
     def update(self, number, kind, payload):
@@ -774,7 +1030,8 @@ class Controller(QObject):
         self.bridge.close()
         self.audio.close()
         self.queue.put(None)
-        self.server.should_exit = True
+        if self.server is not None:
+            self.server.should_exit = True
         self.ocr.close()
         self.tray.hide()
         self.pool.shutdown(wait=False, cancel_futures=True)
@@ -801,9 +1058,20 @@ def main():
     debug = '--debug' in sys.argv[1:] or os.environ.get('VOICE_DEBUG', '').lower() in ('1', 'true', 'yes')
     configure_logging(debug)
     try:
+        from .settings_widgets import set_windows_app_id
+        set_windows_app_id('VoxIME.VoicePC')
         app = QApplication(sys.argv)
+        app.setWindowIcon(render_tray_icon('normal', sizes=(16, 24, 32, 48, 64, 128)))
         app.setQuitOnLastWindowClosed(False)
         controller = Controller(app, debug=debug)
+        needs_setup = (controller.settings.voice_route != 'local'
+                       and not controller.direct.configured
+                       and not controller.settings.hub_url)
+        if needs_setup:
+            QTimer.singleShot(250, controller.open_settings)
+        ready_file = os.environ.pop('VOICE_READY_FILE', None)
+        if ready_file:
+            QTimer.singleShot(0, lambda: signal_ready(ready_file))
         return app.exec()
     except Exception:
         logging.exception('Voice client failed')

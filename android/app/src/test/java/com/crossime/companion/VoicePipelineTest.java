@@ -27,6 +27,12 @@ public final class VoicePipelineTest {
             try { WebDavClient.validateHttpsOrigin(origin); throw new AssertionError(); } catch (IllegalArgumentException expected) {}
         }
         WebDavClient.bearerHttps("https://example.org", "sample.token-2_");
+        WebDavClient.validateServiceBase("https://api.deepseek.com/v1");
+        WebDavClient.validateServiceBase("https://openrouter.ai/api/v1/");
+        WebDavClient.validateServiceBase("http://192.168.1.5:11434/v1");
+        for (String badService : List.of("http://example.org/v1", "https://a@b/v1", "https://example.org/v1?x=1")) {
+            try { WebDavClient.validateServiceBase(badService); throw new AssertionError(); } catch (IllegalArgumentException expected) {}
+        }
         check(new VoiceContext("app", "字".repeat(400), "", "raw").beforeCursor.length() == 300);
     }
     static short[] tone(int length) {
@@ -251,6 +257,15 @@ public final class VoicePipelineTest {
         check(fallbackCalls.get() == 1);
         check(local.finalizeVoice(null, "半句", DICTATE, full).text.equals("完整草稿"));
         check(fallbackCalls.get() == 2);
+        check(DirectVoiceClient.DEFAULT_DICTATION_SYSTEM.contains("Inverse Text Normalization"));
+        check(DirectVoiceClient.DEFAULT_DICTATION_SYSTEM.contains("绝对不要复述、拼接或输出 context.before_cursor 或 screen_context 中的已有文字"));
+        check(!DirectVoiceClient.DEFAULT_DICTATION_SYSTEM.contains("。"));
+        Map<String, String> corr = new LinkedHashMap<>();
+        corr.put("派森", "Python");
+        corr.put("派森三", "Python 3");
+        check(applyCorrections("用派森三写派森", corr).equals("用Python 3写Python"));
+        check(chooseTier("这是一句六个字", "dictation", DICTATE, 2, 5, 10).equals("medium"));
+        check(chooseTier("一二三四五六七八九十", "dictation", DICTATE, 2, 5, 10).equals("restructure"));
     }
     static WebDavClient http(String port, String token) { return new WebDavClient(URI.create("http://127.0.0.1:" + port), "Bearer " + token); }
     static void integration(String[] args) throws Exception {

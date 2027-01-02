@@ -3,288 +3,879 @@ package com.crossime.companion;
 import android.app.Activity;
 import android.content.*;
 import android.graphics.*;
-import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.*;
 import android.provider.DocumentsContract;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.view.*;
 import android.widget.*;
+import java.util.*;
 import java.util.concurrent.Callable;
 import static android.view.ViewGroup.LayoutParams.*;
+import static com.crossime.companion.VoxUi.*;
 
-public final class MainActivity extends Activity {
+public final class MainActivity extends Activity implements PipelineLiveBus.Listener {
     private static final int PICK_TREE = 42;
     private static final int ACCESS = Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
-    private static final int INK = 0xff172e36, TEAL = 0xff006b61, MUTED = 0xff465e66;
+
     private SecretPrefs settings;
-    private TextView directory, lastSync, feedback;
-    private EditText device, dav, user, password, hub, token;
-    private Switch auto;
-    private Button save, sync, pick;
-    private LinearLayout page;
-    private TextView voiceStatus, voiceFeedback, contextStatus;
-    private EditText qwenUrl, qwenModel, qwenKey, deepseekUrl, deepseekModel, deepseekKey;
-    private Spinner route;
-    private Switch autoStart, autoReturn;
-    private Button permission, saveVoice, testVoice, clearKeys;
-    private ScrollView scroll;
-    private TextView voiceHeading;
+    private VoxNavBar navBar;
+    private VoxSwitch advSwitch;
+    private final List<ScrollView> pages = new ArrayList<>();
+    private int currentTab = 0;
+
+    // Tab 0: 模型
+    private PipelineBannerView pipeline;
+    private VoxSwitch asrSwitch, llmSwitch;
+    private EditText qwenModel, qwenKey, qwenUrl, deepseekModel, deepseekKey, deepseekUrl;
+    private TextView asrStatus, llmStatus, modelFeedback;
+    private TextView asrTestBtn, llmTestBtn, saveModelBtn;
+
+    // Tab 1: 输入
+    private TextView micStatus, imeStatus, localModelStatus, contextStatus;
+    private TextView micGrantBtn;
+    private VoxSwitch autoStartSwitch, autoReturnSwitch;
+    private VoxSegmentBar contextBar;
+
+    // Tab 2: 同步
+    private EditText deviceInput, davInput, userInput, passInput;
+    private TextView dirStatus, lastSyncText, webdavStatus, syncFeedback;
+    private VoxSwitch autoSyncSwitch;
+    private TextView testWebdavBtn, saveSyncBtn, syncNowBtn;
+
+    // Tab 3: 校对 (高级)
+    private VoxSegmentBar promptModeBar;
+    private EditText dictationPromptInput, rewritePromptInput;
+    private TextView shortTierBadge, medTierBadge, longTierBadge, directSummaryText;
+    private EditText directMaxInput, medMinInput, restructureMinInput;
+    private LinearLayout correctionsList;
+    private final List<EditText[]> correctionRows = new ArrayList<>();
+    private TextView rulesFeedback;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         settings = new SecretPrefs(this);
-        scroll = new ScrollView(this);
-        scroll.setFillViewport(true);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(PAPER);
+
+        root.addView(buildTopBar(), new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
+
+        FrameLayout contentHost = new FrameLayout(this);
+        pages.add(wrapScroll(buildModelsPage()));
+        pages.add(wrapScroll(buildInputPage()));
+        pages.add(wrapScroll(buildSyncPage()));
+        pages.add(wrapScroll(buildRulesPage()));
+        for (int i = 0; i < pages.size(); i++) {
+            ScrollView sv = pages.get(i);
+            sv.setVisibility(i == 0 ? View.VISIBLE : View.GONE);
+            contentHost.addView(sv, MATCH_PARENT, MATCH_PARENT);
+        }
+        root.addView(contentHost, new LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f));
+
+        FrameLayout navWrap = new FrameLayout(this);
+        navWrap.setPadding(dp(this, 16), dp(this, 8), dp(this, 16), dp(this, 12));
+        navBar = new VoxNavBar(this);
+        navBar.addTab("模型", "layers");
+        navBar.addTab("输入", "wave");
+        navBar.addTab("同步", "monitor");
+        navBar.addTab("校对", "spark");
+        navBar.setTabVisible(3, settings.showAdvanced());
+        navBar.setOnTabSelected(this::switchTab);
+        navWrap.addView(navBar, new FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
+        root.addView(navWrap, new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
+
         if (Build.VERSION.SDK_INT >= 30) {
             getWindow().setDecorFitsSystemWindows(false);
-            scroll.setOnApplyWindowInsetsListener((view, window) -> {
+            root.setOnApplyWindowInsetsListener((view, window) -> {
                 Insets insets = window.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.ime() | WindowInsets.Type.displayCutout());
                 view.setPadding(insets.left, insets.top, insets.right, insets.bottom);
+                navWrap.setVisibility(window.isVisible(WindowInsets.Type.ime()) ? View.GONE : View.VISIBLE);
                 return window;
             });
         }
-        page = new LinearLayout(this);
-        page.setOrientation(LinearLayout.VERTICAL);
-        page.setPadding(dp(20), dp(24), dp(20), dp(32));
-        scroll.addView(page, MATCH_PARENT, WRAP_CONTENT);
-        text(page, "跨端输入伴侣", 14, TEAL, true);
-        button(page, "语音输入 · 设置与测试 ↓", false, v -> scroll.smoothScrollTo(0, voiceHeading.getTop()));
-        text(page, "词库同步", 29, INK, true);
-        LinearLayout status = card();
-        directory = text(status, "", 17, INK, true);
-        lastSync = text(status, "", 15, MUTED, false);
-        pick = button(status, "选择小企鹅 sync 目录", false, v -> chooseTree());
-        text(status, "在系统侧边栏选小企鹅输入法，依次打开 data → rime → sync。", 13, MUTED, false);
-        sync = button(page, "立即同步词库", true, v -> persist(true));
-        feedback = text(page, "", 14, TEAL, false);
-        feedback.setVisibility(View.GONE);
-        LinearLayout options = card();
-        auto = new Switch(this);
-        auto.setText("每 6 小时自动同步");
-        auto.setTextColor(INK);
-        auto.setTextSize(16);
-        auto.setMinHeight(dp(48));
-        auto.setChecked(settings.automatic());
-        options.addView(auto, MATCH_PARENT, WRAP_CONTENT);
-        text(options, "按系统调度交换快照。要导出新词或合并电脑词库，请在中州韵（雾）键盘点「… → 雾凇拼音 → 同步」。", 14, MUTED, false);
-        LinearLayout server = card();
-        text(server, "设备与 WebDAV", 18, INK, true);
-        device = field(server, "设备标识", settings.device(), false);
-        dav = field(server, "WebDAV 地址", settings.dav(), false);
-        user = field(server, "用户名", settings.user(), false);
-        password = field(server, "WebDAV 密码", "", true);
-        text(server, "语音中枢 · 可选", 18, INK, true);
-        text(server, "保存令牌后，同步会刷新语音热词。清空中枢地址可暂停刷新。", 13, MUTED, false);
-        hub = field(server, "中枢地址", settings.hub(), false);
-        token = field(server, "中枢令牌", "", true);
-        text(server, "密码和令牌加密保存在本机，留空可沿用已保存的值。请保持 FlClash 内网分流开启。", 13, MUTED, false);
-        save = button(page, "保存配置", false, v -> persist(false));
-        addVoiceSettings();
-        setContentView(scroll);
-        refresh();
-    }
 
-    private Switch toggle(LinearLayout parent, String title, boolean checked) {
-        Switch view = new Switch(this);
-        view.setText(title);
-        view.setTextColor(INK);
-        view.setTextSize(15);
-        view.setMinHeight(dp(48));
-        view.setChecked(checked);
-        add(parent, view, 4);
-        return view;
-    }
-
-    private void addVoiceSettings() {
-        voiceHeading = text(page, "语音输入", 29, INK, true);
-        LinearLayout state = card();
-        voiceStatus = text(state, "", 16, INK, true);
-        permission = button(state, "申请麦克风权限", true, v -> requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, 43));
-        button(state, "去系统开启语音输入法", false, v -> startActivity(new Intent(android.provider.Settings.ACTION_INPUT_METHOD_SETTINGS)));
-        text(state, "定制小企鹅：长按空格说话，松手自动精校，上滑后松手取消。首次使用请授权小企鹅录音。自动、直连、离线都沿用下方设置和本机模型。\n备用语音键盘：启用「跨端输入语音」后，可在小企鹅的虚拟键盘设置中选择它作为首选语音输入。", 14, MUTED, false);
-        LinearLayout options = card();
-        text(options, "语音处理方式", 18, INK, true);
-        route = new Spinner(this);
-        route.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
-                new String[]{"自动 · 中枢不可用时直连", "直连千问与 DeepSeek · 跳过 VPS", "仅本机离线"}));
-        route.setSelection(settings.voiceRouteMode().ordinal());
-        route.setMinimumHeight(dp(48));
-        add(options, route, 4);
-        autoStart = toggle(options, "切入语音键盘自动开始录音", settings.voiceAutoStart());
-        autoReturn = toggle(options, "完成后自动切回键盘", settings.voiceAutoReturn());
-        text(options, "中枢沿用上方已保存的地址和令牌，并保存文字历史。仅本机模式不联网处理语音，不支持改写选区。词库同步独立运行。", 13, MUTED, false);
-        addContextSettings();
-        LinearLayout api = card();
-        text(api, "手机直连", 18, INK, true);
-        text(api, "保存密钥后，自动回退和直连会将录音发给千问，将转写、应用包名、光标前最多 300 字及选区发给 DeepSeek，可能产生费用。密钥在本机加密保存，留空沿用。", 14, MUTED, false);
-        qwenUrl = field(api, "千问 HTTPS 地址", settings.qwenUrl(), false);
-        text(api, "默认北京地域。新加坡地域请填 https://dashscope-intl.aliyuncs.com", 13, MUTED, false);
-        qwenModel = field(api, "千问识别模型", settings.qwenModel(), false);
-        qwenKey = field(api, "千问 API Key", "", true);
-        deepseekUrl = field(api, "DeepSeek HTTPS 地址", settings.deepseekUrl(), false);
-        deepseekModel = field(api, "DeepSeek 校对模型", settings.deepseekModel(), false);
-        deepseekKey = field(api, "DeepSeek API Key", "", true);
-        saveVoice = button(api, "保存语音配置", true, v -> persistVoice());
-        testVoice = button(api, "测试语音链路", false, v -> runVoiceTask(this::checkVoice));
-        text(api, "测试使用已保存的模式和密钥，只检查模型文件、服务状态和模型列表，不录音。", 13, MUTED, false);
-        voiceFeedback = text(api, "", 15, TEAL, true);
-        clearKeys = button(api, "清空直连密钥", false, v -> new android.app.AlertDialog.Builder(this)
-                .setMessage("清除本机保存的千问和 DeepSeek 密钥？词库和中枢配置会保留。")
-                .setNegativeButton("取消", null).setPositiveButton("清除", (dialog, which) -> runVoiceTask(() -> {
-                    settings.clearDirectKeys();
-                    runOnUiThread(this::resetKeys);
-                    return "直连密钥已清除";
-                })).show());
-    }
-    private void addContextSettings() {
-        LinearLayout panel = card();
-        text(panel, "上下文填充", 18, INK, true);
-        text(panel, "仅词库不读取屏幕。其他模式仅在开始听写时采集一次。自动模式优先读文字，内容不足时才用本机 OCR。仅识图也需无障碍截图权限。", 14, MUTED, false);
-        text(panel, "截图不会保存或上传。最多 1200 字和 60 个术语可能随请求发给中枢和云端服务，可能包含聊天内容。仅本机离线时不读屏。个人词库由中枢提供。", 13, MUTED, false);
-        Spinner modes = new Spinner(this);
-        ContextEnrichMode[] values = ContextEnrichMode.values();
-        String[] labels = new String[values.length];
-        for (int i = 0; i < labels.length; i++) labels[i] = values[i].label;
-        modes.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, labels));
-        modes.setSelection(settings.contextEnrichMode().ordinal());
-        modes.setMinimumHeight(dp(48));
-        add(panel, modes, 4);
-        contextStatus = text(panel, "", 14, TEAL, true);
-        modes.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            @Override public void onItemSelected(AdapterView<?> parent, View view, int index, long id) {
-                settings.saveContextEnrichMode(values[index]);
-                refreshContextStatus();
+        setContentView(root);
+        if (state != null) {
+            int savedTab = state.getInt("active_tab", 0);
+            if (savedTab > 0 && savedTab < pages.size() && (savedTab != 3 || settings.showAdvanced())) {
+                navBar.select(savedTab, false);
+                switchTab(savedTab);
             }
-            @Override public void onNothingSelected(AdapterView<?> parent) {}
+        }
+        refreshAll();
+    }
+
+    @Override protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putInt("active_tab", currentTab);
+    }
+
+    @Override protected void onStart() {
+        super.onStart();
+        PipelineLiveBus.attach(this);
+    }
+
+    @Override protected void onStop() {
+        PipelineLiveBus.detach(this);
+        super.onStop();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        refreshAll();
+    }
+
+    private ScrollView wrapScroll(View child) {
+        ScrollView sv = new ScrollView(this);
+        sv.setFillViewport(true);
+        sv.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        sv.addView(child, MATCH_PARENT, WRAP_CONTENT);
+        return sv;
+    }
+
+    private LinearLayout pageColumn() {
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(this, 16), dp(this, 6), dp(this, 16), dp(this, 16));
+        return col;
+    }
+
+    private View buildTopBar() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(dp(this, 18), dp(this, 12), dp(this, 18), dp(this, 8));
+
+        VoxIconView logo = new VoxIconView(this, "voxime", INK, 22);
+        bar.addView(logo, new LinearLayout.LayoutParams(dp(this, 26), dp(this, 26)));
+
+        TextView brand = label(this, "VoxIME", 20, INK, true);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f);
+        blp.leftMargin = dp(this, 8);
+        bar.addView(brand, blp);
+
+        TextView advTxt = label(this, "高级", 13, SUBTLE, false);
+        bar.addView(advTxt);
+
+        advSwitch = new VoxSwitch(this, settings.showAdvanced());
+        advSwitch.setOnToggle(on -> {
+            settings.saveShowAdvanced(on);
+            navBar.setTabVisible(3, on);
+            if (!on && currentTab == 3) switchTab(0);
         });
-        button(panel, "去开启无障碍读屏", false, v -> {
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT);
+        slp.leftMargin = dp(this, 8);
+        bar.addView(advSwitch, slp);
+        return bar;
+    }
+
+    private void switchTab(int idx) {
+        if (idx == currentTab) return;
+        pages.get(currentTab).setVisibility(View.GONE);
+        currentTab = idx;
+        ScrollView next = pages.get(idx);
+        next.setAlpha(0.35f);
+        next.setVisibility(View.VISIBLE);
+        next.animate().alpha(1f).setDuration(150).start();
+    }
+
+    private void addGap(LinearLayout parent, View child, int topDp) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT);
+        lp.topMargin = dp(this, topDp);
+        parent.addView(child, lp);
+    }
+
+    // ────────────────────────── Tab 0: 模型 ──────────────────────────
+    private View buildModelsPage() {
+        LinearLayout col = pageColumn();
+
+        pipeline = new PipelineBannerView(this);
+        pipeline.setOnManualRefine(this::runManualRefine);
+        col.addView(pipeline, new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
+
+        // ASR Card
+        LinearLayout asrCard = card(this);
+        LinearLayout asrHead = new LinearLayout(this);
+        asrHead.setOrientation(LinearLayout.HORIZONTAL);
+        asrHead.setGravity(Gravity.CENTER_VERTICAL);
+        asrHead.addView(new VoxIconView(this, "mic", INK, 16, COBALT, 16), new LinearLayout.LayoutParams(dp(this, 32), dp(this, 32)));
+        TextView asrName = label(this, "语音转文字", 16, INK, true);
+        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT);
+        nlp.leftMargin = dp(this, 10);
+        asrHead.addView(asrName, nlp);
+        TextView asrTag = monoLabel(this, "ASR", 11, MUTED, true);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f);
+        tlp.leftMargin = dp(this, 6);
+        asrHead.addView(asrTag, tlp);
+        asrSwitch = new VoxSwitch(this, settings.asrEnabled());
+        asrSwitch.setOnToggle(on -> syncPipelineMeta());
+        asrHead.addView(asrSwitch);
+        asrCard.addView(asrHead);
+
+        addGap(asrCard, label(this, "模型", 12, SUBTLE, true), 12);
+        qwenModel = insetInput(this, "qwen3-asr-flash", settings.qwenModel(), true, false);
+        addGap(asrCard, qwenModel, 4);
+
+        addGap(asrCard, label(this, "API Key", 12, SUBTLE, true), 10);
+        qwenKey = insetInput(this, "已加密保存，留空沿用", "", true, true);
+        addGap(asrCard, passwordRow(this, qwenKey), 4);
+
+        CollapsibleBox asrMore = new CollapsibleBox(this);
+        asrMore.addView(label(this, "服务地址（HTTPS 或局域网，可含路径）", 12, SUBTLE, true));
+        qwenUrl = insetInput(this, "https://dashscope.aliyuncs.com", settings.qwenUrl(), true, false);
+        addGap(asrMore, qwenUrl, 4);
+        addGap(asrCard, asrMore, 10);
+
+        asrCard.addView(divider(this));
+        LinearLayout asrFoot = new LinearLayout(this);
+        asrFoot.setOrientation(LinearLayout.HORIZONTAL);
+        asrFoot.setGravity(Gravity.CENTER_VERTICAL);
+        TextView asrMoreBtn = label(this, "更多设置 ⌄", 12, SUBTLE, false);
+        asrMoreBtn.setPadding(dp(this, 4), dp(this, 6), dp(this, 10), dp(this, 6));
+        asrMoreBtn.setOnClickListener(v -> {
+            boolean open = !asrMore.isExpanded();
+            asrMore.setExpanded(open, true);
+            asrMoreBtn.setText(open ? "收起设置 ⌃" : "更多设置 ⌄");
+        });
+        asrFoot.addView(asrMoreBtn);
+        asrStatus = label(this, "", 12, MUTED, false);
+        asrStatus.setGravity(Gravity.END);
+        asrFoot.addView(asrStatus, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+        asrTestBtn = pillButton(this, "测试连接", false, v -> probeAsr());
+        LinearLayout.LayoutParams asrBtnLp = new LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT);
+        asrBtnLp.leftMargin = dp(this, 8);
+        asrFoot.addView(asrTestBtn, asrBtnLp);
+        asrCard.addView(asrFoot);
+        addGap(col, asrCard, 12);
+
+        // LLM Card
+        LinearLayout llmCard = card(this);
+        LinearLayout llmHead = new LinearLayout(this);
+        llmHead.setOrientation(LinearLayout.HORIZONTAL);
+        llmHead.setGravity(Gravity.CENTER_VERTICAL);
+        llmHead.addView(new VoxIconView(this, "spark", INK, 16, MINT, 11), new LinearLayout.LayoutParams(dp(this, 32), dp(this, 32)));
+        TextView llmName = label(this, "文字精校", 16, INK, true);
+        LinearLayout.LayoutParams llmNameLp = new LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT);
+        llmNameLp.leftMargin = dp(this, 10);
+        llmHead.addView(llmName, llmNameLp);
+        TextView llmTag = monoLabel(this, "LLM", 11, MUTED, true);
+        LinearLayout.LayoutParams llmTagLp = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f);
+        llmTagLp.leftMargin = dp(this, 6);
+        llmHead.addView(llmTag, llmTagLp);
+        llmSwitch = new VoxSwitch(this, settings.llmEnabled());
+        llmSwitch.setOnToggle(on -> syncPipelineMeta());
+        llmHead.addView(llmSwitch);
+        llmCard.addView(llmHead);
+
+        addGap(llmCard, label(this, "模型", 12, SUBTLE, true), 12);
+        deepseekModel = insetInput(this, "deepseek-chat", settings.deepseekModel(), true, false);
+        addGap(llmCard, deepseekModel, 4);
+
+        addGap(llmCard, label(this, "API Key", 12, SUBTLE, true), 10);
+        deepseekKey = insetInput(this, "已加密保存，留空沿用", "", true, true);
+        addGap(llmCard, passwordRow(this, deepseekKey), 4);
+
+        CollapsibleBox llmMore = new CollapsibleBox(this);
+        llmMore.addView(label(this, "服务地址（HTTPS 或局域网，可含 /v1）", 12, SUBTLE, true));
+        deepseekUrl = insetInput(this, "https://api.deepseek.com/v1", settings.deepseekUrl(), true, false);
+        addGap(llmMore, deepseekUrl, 4);
+        addGap(llmCard, llmMore, 10);
+
+        llmCard.addView(divider(this));
+        LinearLayout llmFoot = new LinearLayout(this);
+        llmFoot.setOrientation(LinearLayout.HORIZONTAL);
+        llmFoot.setGravity(Gravity.CENTER_VERTICAL);
+        TextView llmMoreBtn = label(this, "更多设置 ⌄", 12, SUBTLE, false);
+        llmMoreBtn.setPadding(dp(this, 4), dp(this, 6), dp(this, 10), dp(this, 6));
+        llmMoreBtn.setOnClickListener(v -> {
+            boolean open = !llmMore.isExpanded();
+            llmMore.setExpanded(open, true);
+            llmMoreBtn.setText(open ? "收起设置 ⌃" : "更多设置 ⌄");
+        });
+        llmFoot.addView(llmMoreBtn);
+        llmStatus = label(this, "", 12, MUTED, false);
+        llmStatus.setGravity(Gravity.END);
+        llmFoot.addView(llmStatus, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+        llmTestBtn = pillButton(this, "测试连接", false, v -> probeLlm());
+        LinearLayout.LayoutParams llmBtnLp = new LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT);
+        llmBtnLp.leftMargin = dp(this, 8);
+        llmFoot.addView(llmTestBtn, llmBtnLp);
+        llmCard.addView(llmFoot);
+        addGap(col, llmCard, 12);
+
+        // Save row
+        LinearLayout saveRow = new LinearLayout(this);
+        saveRow.setOrientation(LinearLayout.HORIZONTAL);
+        saveRow.setGravity(Gravity.CENTER_VERTICAL);
+        modelFeedback = label(this, "", 12, MUTED, false);
+        saveRow.addView(modelFeedback, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+        saveModelBtn = pillButton(this, "✓  保存并应用", true, v -> persistVoice());
+        saveRow.addView(saveModelBtn);
+        addGap(col, saveRow, 12);
+        return col;
+    }
+
+    // ────────────────────────── Tab 1: 输入 ──────────────────────────
+    private View buildInputPage() {
+        LinearLayout col = pageColumn();
+
+        LinearLayout permCard = card(this);
+        permCard.addView(cardHeader("键盘与权限", "IME"));
+        micStatus = label(this, "", 13, INK, true);
+        addGap(permCard, micStatus, 10);
+        imeStatus = label(this, "", 13, SUBTLE, false);
+        addGap(permCard, imeStatus, 6);
+        localModelStatus = label(this, "", 13, SUBTLE, false);
+        addGap(permCard, localModelStatus, 6);
+
+        LinearLayout permBtns = new LinearLayout(this);
+        permBtns.setOrientation(LinearLayout.HORIZONTAL);
+        micGrantBtn = pillButton(this, "授权麦克风", true, v ->
+                requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, 43));
+        permBtns.addView(micGrantBtn);
+        TextView imeBtn = pillButton(this, "输入法设置", false, v ->
+                startActivity(new Intent(android.provider.Settings.ACTION_INPUT_METHOD_SETTINGS)));
+        LinearLayout.LayoutParams imeLp = new LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT);
+        imeLp.leftMargin = dp(this, 8);
+        permBtns.addView(imeBtn, imeLp);
+        TextView switchImeBtn = pillButton(this, "切换输入法", false, v ->
+                getSystemService(android.view.inputmethod.InputMethodManager.class).showInputMethodPicker());
+        LinearLayout.LayoutParams swImeLp = new LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT);
+        swImeLp.leftMargin = dp(this, 8);
+        permBtns.addView(switchImeBtn, swImeLp);
+        addGap(permCard, permBtns, 12);
+        col.addView(permCard);
+
+        LinearLayout behaviorCard = card(this);
+        behaviorCard.addView(cardHeader("语音键盘", "BEHAVIOR"));
+        autoStartSwitch = new VoxSwitch(this, settings.voiceAutoStart());
+        autoReturnSwitch = new VoxSwitch(this, settings.voiceAutoReturn());
+        autoStartSwitch.setOnToggle(on -> settings.saveInputBehavior(on, autoReturnSwitch.isChecked()));
+        autoReturnSwitch.setOnToggle(on -> settings.saveInputBehavior(autoStartSwitch.isChecked(), on));
+        addGap(behaviorCard, toggleRow("切入语音键盘自动开始录音", autoStartSwitch), 10);
+        addGap(behaviorCard, toggleRow("完成后自动切回键盘", autoReturnSwitch), 10);
+        addGap(col, behaviorCard, 12);
+
+        LinearLayout ctxCard = card(this);
+        ctxCard.addView(cardHeader("屏幕上下文", "OCR"));
+        ContextEnrichMode[] modes = ContextEnrichMode.values();
+        String[] shortNames = new String[modes.length];
+        for (int i = 0; i < modes.length; i++) {
+            String full = modes[i].label;
+            int dot = full.indexOf('·');
+            shortNames[i] = (dot > 0 ? full.substring(0, dot) : full).trim();
+        }
+        contextBar = new VoxSegmentBar(this, shortNames);
+        contextBar.select(settings.contextEnrichMode().ordinal(), false);
+        contextBar.setOnSelect(idx -> {
+            settings.saveContextEnrichMode(modes[idx]);
+            refreshContextStatus();
+        });
+        addGap(ctxCard, contextBar, 12);
+        contextStatus = label(this, "", 12, MUTED, false);
+        addGap(ctxCard, contextStatus, 10);
+        TextView accBtn = pillButton(this, "去开启无障碍读屏", false, v -> {
             try { startActivity(new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)); }
-            catch (ActivityNotFoundException unavailable) { notifyUser("请在系统设置中搜索无障碍"); }
+            catch (ActivityNotFoundException unavailable) { toast("请在系统设置中搜索无障碍"); }
+        });
+        addGap(ctxCard, accBtn, 10);
+        addGap(col, ctxCard, 12);
+        return col;
+    }
+
+    // ────────────────────────── Tab 2: 同步 ──────────────────────────
+    private View buildSyncPage() {
+        LinearLayout col = pageColumn();
+
+        LinearLayout davCard = card(this);
+        davCard.addView(cardHeader("WebDAV 词库同步", "SYNC"));
+
+        addGap(davCard, label(this, "设备标识", 12, SUBTLE, true), 12);
+        deviceInput = insetInput(this, "android_phone", settings.device(), true, false);
+        addGap(davCard, deviceInput, 4);
+
+        addGap(davCard, label(this, "WebDAV 地址", 12, SUBTLE, true), 10);
+        davInput = insetInput(this, "https://dav.example.com", settings.dav(), true, false);
+        addGap(davCard, davInput, 4);
+
+        addGap(davCard, label(this, "用户名", 12, SUBTLE, true), 10);
+        userInput = insetInput(this, "voice", settings.user(), true, false);
+        addGap(davCard, userInput, 4);
+
+        addGap(davCard, label(this, "WebDAV 密码", 12, SUBTLE, true), 10);
+        passInput = insetInput(this, "已加密保存，留空沿用", "", true, true);
+        addGap(davCard, passwordRow(this, passInput), 4);
+
+        addGap(davCard, label(this, "小企鹅 sync 目录", 12, SUBTLE, true), 10);
+        LinearLayout dirRow = new LinearLayout(this);
+        dirRow.setOrientation(LinearLayout.HORIZONTAL);
+        dirRow.setGravity(Gravity.CENTER_VERTICAL);
+        dirStatus = label(this, "", 13, SUBTLE, false);
+        dirStatus.setBackground(pill(this, INSET, 12, BORDER, 1));
+        dirStatus.setPadding(dp(this, 12), dp(this, 10), dp(this, 12), dp(this, 10));
+        dirRow.addView(dirStatus, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+        TextView pickBtn = pillButton(this, "选择目录", false, v -> chooseTree());
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT);
+        plp.leftMargin = dp(this, 8);
+        dirRow.addView(pickBtn, plp);
+        addGap(davCard, dirRow, 4);
+
+        autoSyncSwitch = new VoxSwitch(this, settings.automatic());
+        addGap(davCard, toggleRow("每 6 小时自动同步词库", autoSyncSwitch), 12);
+
+        lastSyncText = label(this, "", 12, MUTED, false);
+        addGap(davCard, lastSyncText, 6);
+
+        davCard.addView(divider(this));
+        webdavStatus = label(this, "", 12, MUTED, false);
+        davCard.addView(webdavStatus);
+
+        LinearLayout davBtns = new LinearLayout(this);
+        davBtns.setOrientation(LinearLayout.HORIZONTAL);
+        davBtns.setGravity(Gravity.CENTER_VERTICAL);
+        testWebdavBtn = pillButton(this, "测试连接", false, v -> probeWebDav());
+        saveSyncBtn = pillButton(this, "保存", false, v -> persistSync(false));
+        syncNowBtn = pillButton(this, "立即同步", true, v -> persistSync(true));
+        davBtns.addView(testWebdavBtn);
+        LinearLayout.LayoutParams saveLp = new LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT);
+        saveLp.leftMargin = dp(this, 8);
+        davBtns.addView(saveSyncBtn, saveLp);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f);
+        slp.leftMargin = dp(this, 8);
+        davBtns.addView(syncNowBtn, slp);
+        addGap(davCard, davBtns, 10);
+
+        syncFeedback = label(this, "", 12, SYNC_GREEN, false);
+        syncFeedback.setVisibility(View.GONE);
+        addGap(davCard, syncFeedback, 8);
+        col.addView(davCard);
+
+        LinearLayout secCard = card(this);
+        secCard.addView(cardHeader("密钥管理", "SECURITY"));
+        TextView clearBtn = pillButton(this, "清空本机保存的直连密钥", false, v ->
+                new android.app.AlertDialog.Builder(this)
+                        .setMessage("清除本机保存的语音转写和文字精校密钥？词库同步配置会保留。")
+                        .setNegativeButton("取消", null)
+                        .setPositiveButton("清除", (d, w) -> runWorker(() -> {
+                            settings.clearDirectKeys();
+                            return "直连密钥已清除";
+                        }, msg -> {
+                            qwenKey.setText("");
+                            deepseekKey.setText("");
+                            refreshAll();
+                            toast(msg);
+                        })).show());
+        clearBtn.setTextColor(ERROR_RED);
+        addGap(secCard, clearBtn, 10);
+        addGap(col, secCard, 12);
+        return col;
+    }
+
+    // ────────────────────────── Tab 3: 校对 (高级) ──────────────────────────
+    private View buildRulesPage() {
+        LinearLayout col = pageColumn();
+
+        LinearLayout promptCard = card(this);
+        LinearLayout pHead = new LinearLayout(this);
+        pHead.setOrientation(LinearLayout.HORIZONTAL);
+        pHead.setGravity(Gravity.CENTER_VERTICAL);
+        pHead.addView(new VoxIconView(this, "prompt", INK, 18), new LinearLayout.LayoutParams(dp(this, 22), dp(this, 22)));
+        TextView pTitle = label(this, "系统提示词", 16, INK, true);
+        LinearLayout.LayoutParams ptlp = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f);
+        ptlp.leftMargin = dp(this, 8);
+        pHead.addView(pTitle, ptlp);
+        TextView resetBtn = label(this, "恢复默认", 12, SUBTLE, true);
+        resetBtn.setPadding(dp(this, 8), dp(this, 6), dp(this, 4), dp(this, 6));
+        resetBtn.setOnClickListener(v -> restoreDefaultRules());
+        pHead.addView(resetBtn);
+        promptCard.addView(pHead);
+
+        promptModeBar = new VoxSegmentBar(this, "听写校对", "选区改写");
+        addGap(promptCard, promptModeBar, 10);
+
+        dictationPromptInput = promptEditor(settings.dictationPrompt());
+        rewritePromptInput = promptEditor(settings.rewritePrompt());
+        rewritePromptInput.setVisibility(View.GONE);
+        promptModeBar.setOnSelect(idx -> {
+            dictationPromptInput.setVisibility(idx == 0 ? View.VISIBLE : View.GONE);
+            rewritePromptInput.setVisibility(idx == 1 ? View.VISIBLE : View.GONE);
+        });
+        addGap(promptCard, dictationPromptInput, 10);
+        addGap(promptCard, rewritePromptInput, 10);
+        col.addView(promptCard);
+
+        // Tier Card
+        LinearLayout tierCard = card(this);
+        LinearLayout tHead = new LinearLayout(this);
+        tHead.setOrientation(LinearLayout.HORIZONTAL);
+        tHead.setGravity(Gravity.CENTER_VERTICAL);
+        tHead.addView(label(this, "校对分档", 16, INK, true), new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+        CollapsibleBox tierBox = new CollapsibleBox(this);
+        TextView editTierBtn = label(this, "编辑阈值 ⌄", 12, SUBTLE, false);
+        editTierBtn.setOnClickListener(v -> {
+            boolean open = !tierBox.isExpanded();
+            tierBox.setExpanded(open, true);
+            editTierBtn.setText(open ? "收起阈值 ⌃" : "编辑阈值 ⌄");
+        });
+        tHead.addView(editTierBtn);
+        tierCard.addView(tHead);
+
+        LinearLayout pills = new LinearLayout(this);
+        pills.setOrientation(LinearLayout.HORIZONTAL);
+        shortTierBadge = tierPill(COBALT_SOFT, COBALT_TEXT);
+        medTierBadge = tierPill(MINT_SOFT, MINT_TEXT);
+        longTierBadge = tierPill(LIME_SOFT, LIME_TEXT);
+        pills.addView(shortTierBadge, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams mp1 = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f);
+        mp1.leftMargin = dp(this, 8);
+        pills.addView(medTierBadge, mp1);
+        LinearLayout.LayoutParams mp2 = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f);
+        mp2.leftMargin = dp(this, 8);
+        pills.addView(longTierBadge, mp2);
+        addGap(tierCard, pills, 10);
+
+        directSummaryText = label(this, "", 12, MUTED, false);
+        addGap(tierCard, directSummaryText, 8);
+
+        directMaxInput = numberInput(settings.directMaxUnits());
+        medMinInput = numberInput(settings.mediumMinUnits());
+        restructureMinInput = numberInput(settings.restructureMinUnits());
+        TextWatcher watcher = new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) { updateTierBadges(); }
+            @Override public void afterTextChanged(Editable s) {}
+        };
+        directMaxInput.addTextChangedListener(watcher);
+        medMinInput.addTextChangedListener(watcher);
+        restructureMinInput.addTextChangedListener(watcher);
+        tierBox.addView(label(this, "免校对上限（不超过此字数直接上屏）", 12, SUBTLE, true));
+        addGap(tierBox, directMaxInput, 4);
+        addGap(tierBox, label(this, "常规校对起点", 12, SUBTLE, true), 8);
+        addGap(tierBox, medMinInput, 4);
+        addGap(tierBox, label(this, "长句整理起点", 12, SUBTLE, true), 8);
+        addGap(tierBox, restructureMinInput, 4);
+        addGap(tierCard, tierBox, 10);
+        addGap(col, tierCard, 12);
+
+        // Corrections Card
+        LinearLayout corrCard = card(this);
+        LinearLayout cHead = new LinearLayout(this);
+        cHead.setOrientation(LinearLayout.HORIZONTAL);
+        cHead.setGravity(Gravity.CENTER_VERTICAL);
+        cHead.addView(label(this, "固定纠错", 16, INK, true), new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+        TextView addRuleBtn = label(this, "+ 添加规则", 12, INK, true);
+        addRuleBtn.setPadding(dp(this, 8), dp(this, 4), dp(this, 4), dp(this, 4));
+        addRuleBtn.setOnClickListener(v -> addCorrectionRow("", ""));
+        cHead.addView(addRuleBtn);
+        corrCard.addView(cHead);
+
+        correctionsList = new LinearLayout(this);
+        correctionsList.setOrientation(LinearLayout.VERTICAL);
+        addGap(corrCard, correctionsList, 8);
+        addGap(corrCard, label(this, "识别到左侧词语时，自动替换为右侧文本", 12, MUTED, false), 6);
+        addGap(col, corrCard, 12);
+
+        LinearLayout saveRuleRow = new LinearLayout(this);
+        saveRuleRow.setOrientation(LinearLayout.HORIZONTAL);
+        saveRuleRow.setGravity(Gravity.CENTER_VERTICAL);
+        rulesFeedback = label(this, "", 12, MUTED, false);
+        saveRuleRow.addView(rulesFeedback, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+        saveRuleRow.addView(pillButton(this, "✓  保存校对规则", true, v -> persistRules()));
+        addGap(col, saveRuleRow, 12);
+
+        loadCorrectionsIntoUi(settings.corrections());
+        updateTierBadges();
+        return col;
+    }
+
+    private LinearLayout cardHeader(String title, String tag) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.addView(label(this, title, 16, INK, true));
+        TextView mono = monoLabel(this, tag, 11, MUTED, true);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT);
+        lp.leftMargin = dp(this, 8);
+        row.addView(mono, lp);
+        return row;
+    }
+
+    private LinearLayout toggleRow(String title, VoxSwitch sw) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.addView(label(this, title, 14, INK, false), new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+        row.addView(sw);
+        return row;
+    }
+
+    private EditText promptEditor(String text) {
+        EditText ed = new EditText(this);
+        ed.setText(text);
+        ed.setTextSize(12.5f);
+        ed.setTextColor(INK);
+        ed.setTypeface(Typeface.MONOSPACE);
+        ed.setGravity(Gravity.TOP | Gravity.START);
+        ed.setMinLines(8);
+        ed.setBackground(pill(this, EDITOR_BG, 14, BORDER, 1));
+        ed.setPadding(dp(this, 12), dp(this, 10), dp(this, 12), dp(this, 10));
+        return ed;
+    }
+
+    private TextView tierPill(int bg, int fg) {
+        TextView tv = label(this, "", 12, fg, true);
+        tv.setGravity(Gravity.CENTER);
+        tv.setBackground(pill(this, bg, 16));
+        tv.setPadding(dp(this, 8), dp(this, 8), dp(this, 8), dp(this, 8));
+        return tv;
+    }
+
+    private EditText numberInput(int value) {
+        EditText ed = insetInput(this, "", String.valueOf(value), true, false);
+        ed.setInputType(InputType.TYPE_CLASS_NUMBER);
+        return ed;
+    }
+
+    private void loadCorrectionsIntoUi(Map<String, String> map) {
+        correctionsList.removeAllViews();
+        correctionRows.clear();
+        for (Map.Entry<String, String> e : map.entrySet()) {
+            addCorrectionRow(e.getKey(), e.getValue());
+        }
+    }
+
+    private void addCorrectionRow(String from, String to) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        EditText left = insetInput(this, "误识别词", from, false, false);
+        EditText right = insetInput(this, "替换为", to, true, false);
+        VoxIconView arrow = new VoxIconView(this, "arrow", MUTED, 15);
+        VoxIconView del = new VoxIconView(this, "trash", SUBTLE, 16);
+        del.setBackground(pill(this, PAPER, 16));
+        del.setPadding(dp(this, 7), dp(this, 7), dp(this, 7), dp(this, 7));
+
+        row.addView(left, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(dp(this, 24), dp(this, 24));
+        alp.leftMargin = dp(this, 4);
+        alp.rightMargin = dp(this, 4);
+        row.addView(arrow, alp);
+        row.addView(right, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(this, 34), dp(this, 34));
+        dlp.leftMargin = dp(this, 6);
+        row.addView(del, dlp);
+
+        EditText[] pair = new EditText[]{left, right};
+        correctionRows.add(pair);
+        del.setOnClickListener(v -> {
+            correctionsList.removeView(row);
+            correctionRows.remove(pair);
+        });
+        addGap(correctionsList, row, 8);
+    }
+
+    private void updateTierBadges() {
+        int d = parseInt(directMaxInput, 3);
+        int m = parseInt(medMinInput, 13);
+        int r = parseInt(restructureMinInput, 41);
+        int s1 = d + 1;
+        int s2 = Math.max(s1, m - 1);
+        int m2 = Math.max(m, r - 1);
+        shortTierBadge.setText("短句 " + s1 + "–" + s2);
+        medTierBadge.setText("中句 " + m + "–" + m2);
+        longTierBadge.setText("长句 ≥" + r);
+        directSummaryText.setText(d > 0 ? "不超过 " + d + " 个单位的简单短句直接上屏" : "所有句子均进入模型校对");
+    }
+
+    private static int parseInt(EditText ed, int fallback) {
+        try { return Integer.parseInt(ed.getText().toString().trim()); }
+        catch (NumberFormatException ignored) { return fallback; }
+    }
+
+    private void restoreDefaultRules() {
+        dictationPromptInput.setText(DirectVoiceClient.DEFAULT_DICTATION_SYSTEM);
+        rewritePromptInput.setText(DirectVoiceClient.DEFAULT_REWRITE_SYSTEM);
+        directMaxInput.setText("3");
+        medMinInput.setText("13");
+        restructureMinInput.setText("41");
+        updateTierBadges();
+        rulesFeedback.setText("已恢复默认，点击保存生效");
+        rulesFeedback.setTextColor(MUTED);
+    }
+
+    private void persistRules() {
+        String dict = dictationPromptInput.getText().toString();
+        String rew = rewritePromptInput.getText().toString();
+        int d = parseInt(directMaxInput, 3);
+        int m = parseInt(medMinInput, 13);
+        int r = parseInt(restructureMinInput, 41);
+        Map<String, String> corr = new LinkedHashMap<>();
+        for (EditText[] pair : correctionRows) {
+            String k = pair[0].getText().toString().trim();
+            String v = pair[1].getText().toString().trim();
+            if (!k.isEmpty()) corr.put(k, v);
+        }
+        runWorker(() -> {
+            try {
+                settings.saveRules(dict, rew, d, m, r, corr);
+                return "OK:校对规则已保存";
+            } catch (IllegalArgumentException e) {
+                return "ERR:" + e.getMessage();
+            }
+        }, res -> {
+            boolean ok = res.startsWith("OK:");
+            rulesFeedback.setText(res.substring(res.indexOf(':') + 1));
+            rulesFeedback.setTextColor(ok ? SYNC_GREEN : ERROR_RED);
         });
     }
-    private void refreshContextStatus() {
-        boolean enabled = ScreenContextService.isServiceActive();
-        ContextEnrichMode mode = settings.contextEnrichMode();
-        String detail = !mode.requiresAccessibilityService() ? "当前不读屏" : !enabled ? "暂不读屏，请开启「跨端输入伴侣 · 语音读屏」"
-                : mode.usesOcr() && Build.VERSION.SDK_INT < 30 ? "本机截图需要 Android 11 或更高版本" : "下次听写生效";
-        contextStatus.setText("无障碍服务" + (enabled ? "已开启" : "未开启") + " · " + detail);
+
+    // ────────────────────────── Actions & Probes ──────────────────────────
+    private static String trim(EditText ed) { return ed.getText().toString().trim(); }
+
+    private void syncPipelineMeta() {
+        pipeline.setServiceMeta(asrSwitch.isChecked(), "百炼千问", llmSwitch.isChecked(), "DeepSeek");
     }
-    private void resetKeys() { qwenKey.setText(""); deepseekKey.setText(""); }
-    private static String value(EditText input) { return input.getText().toString().trim(); }
+
     private void persistVoice() {
-        VoiceRouteMode mode = VoiceRouteMode.values()[route.getSelectedItemPosition()];
-        String qUrl = value(qwenUrl), qModel = value(qwenModel), qKey = value(qwenKey);
-        String dUrl = value(deepseekUrl), dModel = value(deepseekModel), dKey = value(deepseekKey);
-        boolean start = autoStart.isChecked(), back = autoReturn.isChecked();
-        runVoiceTask(() -> {
-            try { settings.saveVoice(mode, qUrl, qModel, qKey, dUrl, dModel, dKey, start, back); }
-            catch (IllegalArgumentException invalid) { return invalid.getMessage(); }
-            runOnUiThread(this::resetKeys);
-            return "已保存 · " + mode.label;
+        boolean asrOn = asrSwitch.isChecked(), llmOn = llmSwitch.isChecked();
+        String qU = trim(qwenUrl), qM = trim(qwenModel), qK = trim(qwenKey);
+        String dU = trim(deepseekUrl), dM = trim(deepseekModel), dK = trim(deepseekKey);
+        boolean start = autoStartSwitch.isChecked(), back = autoReturnSwitch.isChecked();
+        modelFeedback.setText("正在保存…");
+        modelFeedback.setTextColor(MUTED);
+        runWorker(() -> {
+            try {
+                settings.saveVoice(asrOn, llmOn, qU, qM, qK, dU, dM, dK, start, back);
+                return "OK:已保存并应用";
+            } catch (IllegalArgumentException invalid) {
+                return "ERR:" + invalid.getMessage();
+            }
+        }, res -> {
+            boolean ok = res.startsWith("OK:");
+            if (ok) {
+                qwenKey.setText("");
+                deepseekKey.setText("");
+                refreshAll();
+            }
+            modelFeedback.setText(res.substring(res.indexOf(':') + 1));
+            modelFeedback.setTextColor(ok ? SYNC_GREEN : ERROR_RED);
         });
     }
-    private void runVoiceTask(Callable<String> task) {
-        voiceFeedback.setText("正在处理…");
-        setBusy(true);
+
+    private void probeAsr() {
+        asrTestBtn.setEnabled(false);
+        asrStatus.setText("测试中…");
+        asrStatus.setTextColor(MUTED);
+        String u = trim(qwenUrl), m = trim(qwenModel), k = trim(qwenKey);
         RimeSyncJobService.WORKER.execute(() -> {
-            String result;
-            try { result = task.call(); } catch (Exception error) { result = "操作失败，请检查配置和系统密钥"; }
-            String message = result;
+            DirectVoiceClient.ProbeOutcome outcome = settings.probeAsr(u, m, k);
             runOnUiThread(() -> {
                 if (isDestroyed()) return;
-                setBusy(false);
-                refresh();
-                voiceFeedback.setText(message);
-                voiceFeedback.requestRectangleOnScreen(new Rect(0, 0, voiceFeedback.getWidth(), voiceFeedback.getHeight()));
+                asrTestBtn.setEnabled(true);
+                asrStatus.setText((outcome.ok ? "● " : "● ") + outcome.message);
+                asrStatus.setTextColor(outcome.ok ? SYNC_GREEN : ERROR_RED);
+                if (outcome.ok && outcome.elapsedMs > 0) pipeline.setProbeLatency(true, outcome.elapsedMs);
             });
         });
     }
-    private String checkVoice() throws Exception {
-        VoiceRouteMode mode = settings.voiceRouteMode();
-        String result = mode.label + (LocalSenseVoiceEngine.isModelReady(this) ? " · 本机模型文件就绪" : " · 缺少本机模型");
-        if (mode == VoiceRouteMode.LOCAL) return result + "\n未发送网络请求";
-        if (mode == VoiceRouteMode.AUTO) {
+
+    private void probeLlm() {
+        llmTestBtn.setEnabled(false);
+        llmStatus.setText("测试中…");
+        llmStatus.setTextColor(MUTED);
+        String u = trim(deepseekUrl), m = trim(deepseekModel), k = trim(deepseekKey);
+        RimeSyncJobService.WORKER.execute(() -> {
+            DirectVoiceClient.ProbeOutcome outcome = settings.probeLlm(u, m, k);
+            runOnUiThread(() -> {
+                if (isDestroyed()) return;
+                llmTestBtn.setEnabled(true);
+                llmStatus.setText("● " + outcome.message);
+                llmStatus.setTextColor(outcome.ok ? SYNC_GREEN : ERROR_RED);
+                if (outcome.ok && outcome.elapsedMs > 0) pipeline.setProbeLatency(false, outcome.elapsedMs);
+            });
+        });
+    }
+
+    private void runManualRefine(String text) {
+        String u = trim(deepseekUrl), m = trim(deepseekModel), k = trim(deepseekKey);
+        RimeSyncJobService.WORKER.execute(() -> {
+            long startNs = System.nanoTime();
             try {
-                HubVoiceClient client = settings.hubVoiceClient();
-                if (client == null) result += "\n中枢未配置";
-                else {
-                    HubVoiceClient.HealthResult health = client.health();
-                    result += "\n中枢" + (health.status.equals("ok") ? "可达" : "异常") + (health.asrConfigured ? " · 已配置识别" : " · 未配置云识别")
-                            + (health.llmConfigured ? " · 已配置校对" : " · 未配置校对");
+                DirectVoiceClient client = settings.directVoiceClientForRefine(u, m, k);
+                if (client == null) {
+                    runOnUiThread(() -> {
+                        if (!isDestroyed()) pipeline.showManualRefineResult("请先填写文字精校模型与 API Key", -1L, "未配置");
+                    });
+                    return;
                 }
-            } catch (Exception unavailable) { result += "\n中枢不可用"; }
+                VoiceContext ctx = new VoiceContext(getPackageName(), "", "", "dictation");
+                DirectVoiceClient.LlmOutcome out = client.refineDeepSeek(text, ctx);
+                long ms = Math.max(1L, (System.nanoTime() - startNs) / 1_000_000L);
+                runOnUiThread(() -> {
+                    if (!isDestroyed()) pipeline.showManualRefineResult(out.text, ms, out.status);
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    if (!isDestroyed()) pipeline.showManualRefineResult("精校请求失败，请检查地址与密钥", -1L, "失败");
+                });
+            }
+        });
+    }
+
+    private void probeWebDav() {
+        testWebdavBtn.setEnabled(false);
+        webdavStatus.setText("● 测试中…");
+        webdavStatus.setTextColor(MUTED);
+        String u = trim(davInput), acc = trim(userInput), pw = passInput.getText().toString();
+        RimeSyncJobService.WORKER.execute(() -> {
+            DirectVoiceClient.ProbeOutcome outcome = settings.probeWebDav(u, acc, pw);
+            runOnUiThread(() -> {
+                if (isDestroyed()) return;
+                testWebdavBtn.setEnabled(true);
+                webdavStatus.setText("● " + outcome.message);
+                webdavStatus.setTextColor(outcome.ok ? SYNC_GREEN : ERROR_RED);
+            });
+        });
+    }
+
+    private void persistSync(boolean startSync) {
+        String id = trim(deviceInput), url = trim(davInput), account = trim(userInput), pass = passInput.getText().toString();
+        boolean periodic = autoSyncSwitch.isChecked();
+        if ((startSync || periodic) && (!authorized() || (!settings.hasPassword() && pass.isEmpty()))) {
+            showSyncMessage("请先授权小企鹅同步目录并填写 WebDAV 密码", false);
+            return;
         }
-        DirectVoiceClient client = settings.directVoiceClient();
-        return result + (client == null ? "\n未配置直连密钥" : "\n" + client.testQwenAuth() + "\n" + client.testDeepSeekAuth());
-    }
-    private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
-
-    private GradientDrawable rounded(int color, int radius) {
-        GradientDrawable background = new GradientDrawable();
-        background.setColor(color);
-        background.setCornerRadius(dp(radius));
-        return background;
-    }
-
-    private void add(LinearLayout parent, View view, int margin) {
-        LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT);
-        layout.topMargin = dp(margin);
-        parent.addView(view, layout);
-    }
-
-    private LinearLayout card() {
-        LinearLayout layout = new LinearLayout(this);
-        layout.setOrientation(LinearLayout.VERTICAL);
-        layout.setPadding(dp(16), dp(12), dp(16), dp(16));
-        layout.setBackground(rounded(Color.WHITE, 18));
-        add(page, layout, 14);
-        return layout;
+        syncNowBtn.setEnabled(false);
+        saveSyncBtn.setEnabled(false);
+        showSyncMessage(startSync ? "正在同步…" : "正在保存…", true);
+        runWorker(() -> {
+            try { settings.saveWebDav(id, url, account, pass, periodic); }
+            catch (IllegalArgumentException invalid) { return "ERR:" + invalid.getMessage(); }
+            if (!RimeSyncJobService.schedule(this, periodic)) {
+                settings.prefs.edit().putBoolean("auto_sync_enabled", false).apply();
+                return "ERR:配置已保存，但系统未能安排自动同步";
+            }
+            if (!startSync) return "OK:WebDAV 配置已保存";
+            RimeSyncJobService.synchronize(getApplicationContext());
+            return "OK:同步完成，请查看上方同步摘要";
+        }, res -> {
+            syncNowBtn.setEnabled(true);
+            saveSyncBtn.setEnabled(true);
+            boolean ok = res.startsWith("OK:");
+            if (ok) passInput.setText("");
+            refreshAll();
+            showSyncMessage(res.substring(res.indexOf(':') + 1), ok);
+        });
     }
 
-    private TextView text(LinearLayout parent, String label, int size, int color, boolean bold) {
-        TextView view = new TextView(this);
-        view.setText(label);
-        view.setTextSize(size);
-        view.setTextColor(color);
-        view.setLineSpacing(dp(2), 1);
-        if (bold) view.setTypeface(Typeface.DEFAULT_BOLD);
-        add(parent, view, 4);
-        return view;
-    }
-
-    private Button button(LinearLayout parent, String title, boolean primary, View.OnClickListener onClick) {
-        Button button = new Button(this);
-        button.setAllCaps(false);
-        button.setText(title);
-        button.setMinHeight(dp(48));
-        button.setTextSize(16);
-        button.setBackground(rounded(primary ? TEAL : 0xffdef2ee, 12));
-        button.setTextColor(primary ? Color.WHITE : TEAL);
-        button.setOnClickListener(onClick);
-        add(parent, button, 12);
-        return button;
-    }
-
-    private EditText field(LinearLayout parent, String title, String value, boolean secret) {
-        TextView label = text(parent, title, 14, MUTED, false);
-        EditText input = new EditText(this);
-        input.setId(View.generateViewId());
-        label.setLabelFor(input.getId());
-        input.setSingleLine();
-        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-                | (secret ? InputType.TYPE_TEXT_VARIATION_PASSWORD : InputType.TYPE_TEXT_VARIATION_URI));
-        input.setTextSize(16);
-        input.setTextColor(INK);
-        input.setMinHeight(dp(48));
-        input.setText(value);
-        if (secret) {
-            input.setSaveEnabled(false);
-            input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
-            input.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
-        }
-        add(parent, input, 0);
-        return input;
+    private void showSyncMessage(String msg, boolean ok) {
+        syncFeedback.setVisibility(View.VISIBLE);
+        syncFeedback.setText(msg);
+        syncFeedback.setTextColor(ok ? SYNC_GREEN : ERROR_RED);
     }
 
     private boolean authorized() {
@@ -294,25 +885,6 @@ public final class MainActivity extends Activity {
         }
         return false;
     }
-
-    private void refresh() {
-        boolean allowed = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED;
-        boolean enabled = false;
-        for (android.view.inputmethod.InputMethodInfo ime : getSystemService(android.view.inputmethod.InputMethodManager.class).getEnabledInputMethodList()) {
-            if (ime.getPackageName().equals(getPackageName())) enabled = true;
-        }
-        voiceStatus.setText((allowed ? "麦克风已授权" : "麦克风未授权") + (enabled ? " · 语音键盘已启用" : " · 语音键盘未启用")
-                + (LocalSenseVoiceEngine.isModelReady(this) ? "\nSenseVoice 模型文件已就绪" : "\n未安装模型，仅云端可用"));
-        permission.setVisibility(allowed ? View.GONE : View.VISIBLE);
-        qwenKey.setHint(settings.hasQwenKey() ? "已保存" : "未配置");
-        deepseekKey.setHint(settings.hasDeepseekKey() ? "已保存" : "未配置");
-        directory.setText(authorized() ? "已授权小企鹅同步目录" : "尚未授权同步目录");
-        lastSync.setText(settings.prefs.getString("last_sync_summary", "尚未同步"));
-        password.setHint(settings.hasPassword() ? "已保存" : "输入 WebDAV 密码");
-        token.setHint(settings.hasToken() ? "已保存" : "可留空");
-    }
-
-    @Override protected void onResume() { super.onResume(); refresh(); refreshContextStatus(); }
 
     private void chooseTree() {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
@@ -326,70 +898,87 @@ public final class MainActivity extends Activity {
         if (code != PICK_TREE || result != RESULT_OK || data == null || data.getData() == null) return;
         Uri tree = data.getData();
         ContentResolver resolver = getContentResolver();
-        runTask("正在检查目录…", () -> {
+        runWorker(() -> {
             try { new SafSyncStorage(resolver, tree); }
-            catch (Exception e) { return "请选择小企鹅输入法下的 data → rime → sync 目录"; }
-            if ((data.getFlags() & ACCESS) != ACCESS) return "目录需要读写权限";
+            catch (Exception e) { return "ERR:请选择小企鹅输入法下的 data → rime → sync 目录"; }
+            if ((data.getFlags() & ACCESS) != ACCESS) return "ERR:目录需要读写权限";
             resolver.takePersistableUriPermission(tree, ACCESS);
             Uri old = settings.tree();
             settings.prefs.edit().putString("sync_tree_uri", tree.toString()).apply();
             if (old != null && !old.equals(tree)) {
                 try { resolver.releasePersistableUriPermission(old, ACCESS); } catch (SecurityException ignored) {}
             }
-            return "目录授权已保存";
+            return "OK:目录授权已保存";
+        }, res -> {
+            refreshAll();
+            showSyncMessage(res.substring(res.indexOf(':') + 1), res.startsWith("OK:"));
         });
     }
 
-    private void persist(boolean startSync) {
-        String id = device.getText().toString().trim(), url = dav.getText().toString().trim();
-        String account = user.getText().toString().trim(), pass = password.getText().toString();
-        String api = hub.getText().toString().trim(), bearer = token.getText().toString().trim();
-        boolean periodic = auto.isChecked();
-        if ((startSync || periodic) && (!authorized() || (!settings.hasPassword() && pass.isEmpty()))) {
-            notifyUser("请先授权小企鹅目录并填写 WebDAV 密码");
-            return;
+    private void refreshAll() {
+        boolean micAllowed = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+                == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        boolean imeEnabled = false;
+        for (android.view.inputmethod.InputMethodInfo ime :
+                getSystemService(android.view.inputmethod.InputMethodManager.class).getEnabledInputMethodList()) {
+            if (ime.getPackageName().equals(getPackageName())) imeEnabled = true;
         }
-        runTask(startSync ? "正在同步…" : "正在保存…", () -> {
-            try { settings.save(id, url, account, pass, api, bearer, periodic); }
-            catch (IllegalArgumentException invalid) { return invalid.getMessage(); }
-            runOnUiThread(() -> { password.setText(""); token.setText(""); });
-            if (!RimeSyncJobService.schedule(this, periodic)) {
-                settings.prefs.edit().putBoolean("auto_sync_enabled", false).apply();
-                return "配置已保存，系统未能安排自动同步";
-            }
-            if (!startSync) return "配置已保存";
-            RimeSyncJobService.synchronize(getApplicationContext());
-            return "请查看上方同步结果";
-        });
+        micStatus.setText("● 麦克风权限：" + (micAllowed ? "已授权" : "未授权"));
+        micStatus.setTextColor(micAllowed ? SYNC_GREEN : ERROR_RED);
+        micGrantBtn.setVisibility(micAllowed ? View.GONE : View.VISIBLE);
+        imeStatus.setText("● 备用语音输入法：" + (imeEnabled ? "已启用" : "未启用（小企鹅长按空格可直接使用）"));
+        localModelStatus.setText("● 本地 SenseVoice：" + (LocalSenseVoiceEngine.isModelReady(this) ? "模型已就绪" : "未安装本地模型"));
+
+        qwenKey.setHint(settings.hasQwenKey() ? "已保存（留空沿用）" : "填写 API Key");
+        deepseekKey.setHint(settings.hasDeepseekKey() ? "已保存（留空沿用）" : "填写 API Key");
+        asrStatus.setText(settings.hasQwenKey() ? "● 已配置" : "● 待配置");
+        asrStatus.setTextColor(settings.hasQwenKey() ? SYNC_GREEN : MUTED);
+        llmStatus.setText(settings.hasDeepseekKey() ? "● 已配置" : "● 待配置");
+        llmStatus.setTextColor(settings.hasDeepseekKey() ? SYNC_GREEN : MUTED);
+
+        dirStatus.setText(authorized() ? "已授权 · rime/sync" : "尚未授权目录");
+        dirStatus.setTextColor(authorized() ? INK : MUTED);
+        passInput.setHint(settings.hasPassword() ? "已保存（留空沿用）" : "输入 WebDAV 密码");
+        lastSyncText.setText("上次同步：" + settings.prefs.getString("last_sync_summary", "尚未同步"));
+        webdavStatus.setText(settings.hasPassword() ? "● 已配置" : "● 待配置");
+        webdavStatus.setTextColor(settings.hasPassword() ? SYNC_GREEN : MUTED);
+
+        syncPipelineMeta();
+        refreshContextStatus();
     }
 
-    private void notifyUser(String message) {
-        feedback.setText(message);
-        feedback.setVisibility(View.VISIBLE);
-        Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+    private void refreshContextStatus() {
+        boolean enabled = ScreenContextService.isServiceActive();
+        ContextEnrichMode mode = settings.contextEnrichMode();
+        String detail = !mode.requiresAccessibilityService() ? "当前仅使用词库"
+                : !enabled ? "请开启「VoxIME · 语音读屏」"
+                : mode.usesOcr() && Build.VERSION.SDK_INT < 30 ? "本机截图需要 Android 11+" : "下次听写生效";
+        contextStatus.setText("● 无障碍读屏：" + (enabled ? "已开启" : "未开启") + " · " + detail);
+        contextStatus.setTextColor(enabled ? SYNC_GREEN : MUTED);
     }
 
-    private void setBusy(boolean busy) {
-        for (View view : new View[]{sync, save, pick, auto, device, dav, user, password, hub, token,
-                qwenUrl, qwenModel, qwenKey, deepseekUrl, deepseekModel, deepseekKey, route, autoStart, autoReturn,
-                saveVoice, testVoice, clearKeys}) view.setEnabled(!busy);
-    }
+    private interface Callback { void onResult(String message); }
 
-    private void runTask(String message, Callable<String> task) {
-        setBusy(true);
-        feedback.setVisibility(View.VISIBLE);
-        feedback.setText(message);
+    private void runWorker(Callable<String> task, Callback done) {
         RimeSyncJobService.WORKER.execute(() -> {
             String result;
             try { result = task.call(); }
-            catch (Exception error) { result = "操作失败，请检查目录权限和系统密钥"; }
-            String notice = result;
-            runOnUiThread(() -> {
-                if (isDestroyed()) return;
-                setBusy(false);
-                refresh();
-                notifyUser(notice);
-            });
+            catch (Exception error) { result = "ERR:操作失败，请检查配置与权限"; }
+            String finalResult = result;
+            runOnUiThread(() -> { if (!isDestroyed()) done.onResult(finalResult); });
         });
     }
+
+    private void toast(String message) {
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+    }
+
+    // ────────────────────────── Live Pipeline Callbacks ──────────────────────────
+    @Override public void onRecordingStart() { pipeline.showRecording(); }
+    @Override public void onAudioLevel(float rms) { pipeline.pushAudioLevel(rms); }
+    @Override public void onDraft(String text) { pipeline.updateDraft(text); }
+    @Override public void onRefining() { pipeline.showRefining(); }
+    @Override public void onCloudAsr(String text, long asrMs) { pipeline.updateCloudAsr(text, asrMs); }
+    @Override public void onDone(PipelineLiveBus.Snapshot snapshot) { pipeline.showDone(snapshot); }
+    @Override public void onIdle() { pipeline.showIdle(); }
 }

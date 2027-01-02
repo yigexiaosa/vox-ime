@@ -1,5 +1,4 @@
 from pathlib import Path
-import shutil
 import tarfile
 import urllib.request
 
@@ -7,6 +6,23 @@ ROOT = Path(__file__).resolve().parents[1] / 'models'
 MODELS = {
     'sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17': ['model.int8.onnx', 'tokens.txt'],
 }
+
+
+def download_with_progress(url, destination):
+    with urllib.request.urlopen(url, timeout=60) as response, destination.open('wb') as output:
+        total = int(response.headers.get('Content-Length') or 0)
+        downloaded = 0
+        last_percent = -1
+        while chunk := response.read(512 * 1024):
+            output.write(chunk)
+            downloaded += len(chunk)
+            if total > 0:
+                percent = min(100, downloaded * 100 // total)
+                if percent >= last_percent + 5 or percent == 100:
+                    last_percent = percent
+                    print(f'  {downloaded / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MB ({percent}%)', flush=True)
+            elif downloaded % (16 * 1024 * 1024) < len(chunk):
+                print(f'  {downloaded / (1024 * 1024):.1f} MB', flush=True)
 
 
 def fetch(name):
@@ -19,8 +35,8 @@ def fetch(name):
         for url in [source, 'https://gh-proxy.com/' + source]:
             try:
                 print('Downloading', name, flush=True)
-                with urllib.request.urlopen(url, timeout=60) as response, archive.open('wb') as output:
-                    shutil.copyfileobj(response, output, 1024 * 1024)
+                download_with_progress(url, archive)
+                print('Extracting', name, flush=True)
                 with tarfile.open(archive, 'r:bz2') as package:
                     for member in package:
                         if member.isfile() and member.name.startswith(name + '/') and member.name.endswith(('.onnx', '.txt', '.wav')):

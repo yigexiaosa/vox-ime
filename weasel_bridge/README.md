@@ -108,7 +108,7 @@ if ($LASTEXITCODE) { throw 'TSF host test failed' }
 .\weasel_bridge\install_tsf.ps1 -Rollback
 ```
 
-安装或回滚后重新打开应用和语音客户端。若旧 DLL 仍驻留，保存工作并注销后重新登录。只需关闭客户端原生功能时，在 `pc\.env` 设置 `WEASEL_NATIVE_BRIDGE=false` 并重启客户端即可，磁盘上的组件会保持原样。安装和回滚脚本已通过语法检查，尚未在系统目录执行。
+安装或回滚后重新打开应用和语音客户端。若旧 DLL 仍驻留，保存工作并注销后重新登录。只需关闭客户端原生功能时，在设置页「输入」中关闭「小狼毫原生预览」（或在 `pc/config.json` 中设置 `input.weasel_native_bridge: false`）保存即可，磁盘上的组件会保持原样。
 
 ## 安全与隐私
 

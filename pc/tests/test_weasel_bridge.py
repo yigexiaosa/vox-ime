@@ -18,7 +18,7 @@ import pytest
 import win32clipboard
 import win32con
 import win32gui
-from PySide6.QtCore import QObject, QSettings, Qt, QTimer
+from PySide6.QtCore import QObject, Qt, QTimer
 from PySide6.QtWidgets import QApplication
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -297,12 +297,15 @@ def controller(bridge, tmp_path):
     for name in ('hud', 'keys', 'audio', 'injector', 'server', 'ocr', 'tray', 'pool', 'refresh'):
         setattr(control, name, Mock())
     control.audio.noise_floor_db.return_value = None
-    control.settings = Mock(hide_native_hud=False, cloud_asr_finalize=True)
+    control.root = tmp_path
+    control.settings = Settings(root=tmp_path)
+    control.pending_settings = control.dialog = None
+    control._watch_settings()
     control.hide_native_hud = False
+    control.clipboard_sync_enabled = control.settings.clipboard_sync_enabled
     control.hud.isVisible.return_value = False
     control.inline_timer = QTimer(control)
     control.inline_timer.timeout.connect(control._tick_inline)
-    control.prefs = Mock()
     control._reset_native()
     yield control
     control.inline_timer.stop()
@@ -531,25 +534,20 @@ def test_toggle_while_listening(controller, bridge):
 
 
 def test_hud_preferences_and_tray(controller, tmp_path, monkeypatch):
-    path = str(tmp_path / 'settings.ini')
-    controller.prefs = QSettings(path, QSettings.IniFormat)
-    assert controller._load_hide_hud() is False
-    controller.prefs.setValue('hide_native_hud', 'false')
-    assert controller._load_hide_hud() is False
+    from PySide6.QtWidgets import QSystemTrayIcon
+    assert Settings(root=tmp_path).hide_native_hud is False
     controller.set_hide_native_hud(True)
-    controller.prefs.sync()
-    controller.prefs = QSettings(path, QSettings.IniFormat)
-    assert controller._load_hide_hud() is True
+    assert Settings(root=tmp_path).hide_native_hud is True
+    controller.set_hide_native_hud(False)
+    assert controller.hide_native_hud is False and Settings(root=tmp_path).hide_native_hud is False
     monkeypatch.setattr('voice_pc.hud.input_devices', lambda: [])
-    edit = Mock()
-    tray = TrayController(Mock(), Mock(), Mock(), Mock(), hide_hud=controller._load_hide_hud(),
-                          on_toggle_hud=controller.set_hide_native_hud, edit_hotwords=edit)
+    opened = Mock()
+    tray = TrayController(Mock(), Mock(), Mock(), Mock(), open_settings=opened)
     try:
-        next(action for action in tray.menu.actions() if action.text() == '编辑常用词').trigger()
-        edit.assert_called_once()
-        assert tray.hide_hud_action.isChecked() and tray.hide_hud_action.text() == '隐藏原生悬浮窗'
-        tray.hide_hud_action.trigger()
-        assert controller.hide_native_hud is False and controller._load_hide_hud() is False
+        tray.activated.emit(QSystemTrayIcon.Trigger)
+        opened.assert_called_once()
+        tray.open_settings_action.trigger()
+        assert opened.call_count == 2
     finally:
         tray.hide()
 
@@ -1096,7 +1094,8 @@ def test_tray_error_before_idle(controller):
     assert calls.index(call.flash('error')) < calls.index(call.set_activity('idle'))
 
 
-def test_tray_mic_recovery(controller):
+def test_tray_mic_recovery(controller, monkeypatch):
+    monkeypatch.setattr('voice_pc.main.input_devices', lambda: [(1, '不可用'), (2, '备用麦克风')])
     controller.state = 'idle'
     controller.audio.stream = None
     controller.handle('start')
@@ -1104,6 +1103,7 @@ def test_tray_mic_recovery(controller):
     controller.audio.open.side_effect = [OSError('不可用'), None]
     controller.select_mic(1)
     controller.select_mic(2)
+    assert Settings(root=controller.root).mic_device == '备用麦克风'
     assert controller.tray.set_health.call_args_list[-2:] == [call('mic', 'error'), call('mic', None)]
 
 

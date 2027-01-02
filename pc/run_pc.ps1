@@ -35,8 +35,6 @@ function Stop-VoiceClient {
 
 Push-Location $PSScriptRoot
 try {
-    $port = & $python -c 'from voice_pc.config import Settings; print(Settings().pc_asr_port)'
-    if ($LASTEXITCODE -ne 0) { throw '无法读取语音客户端配置。' }
     Stop-VoiceClient
     if ($foreground) {
         & $python -m voice_pc.main @ExtraArgs
@@ -46,22 +44,26 @@ try {
 
     $launchArgs = @('-m', 'voice_pc.main')
     if ($ExtraArgs) { $launchArgs += $ExtraArgs }
-    $client = Start-Process -FilePath $pythonw -ArgumentList $launchArgs `
-        -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -PassThru
-    $startup = [Diagnostics.Stopwatch]::StartNew()
-    while (!$client.HasExited -and $startup.Elapsed.TotalSeconds -lt 10) {
-        try {
-            $health = Invoke-RestMethod -Uri "http://127.0.0.1:$port/health" -TimeoutSec 1
-            if ($health.status -eq 'ok' -and !$client.HasExited) {
+    $previousReady = $env:VOICE_READY_FILE
+    $ready = Join-Path ([IO.Path]::GetTempPath()) ('voxime-' + [guid]::NewGuid() + '.ready')
+    try {
+        $env:VOICE_READY_FILE = $ready
+        $client = Start-Process -FilePath $pythonw -ArgumentList $launchArgs `
+            -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -PassThru
+        $startup = [Diagnostics.Stopwatch]::StartNew()
+        while ($startup.Elapsed.TotalSeconds -lt 15) {
+            if ($client.HasExited) { throw "语音客户端已退出，请查看 $logFile" }
+            if (Test-Path -LiteralPath $ready) {
                 Write-Output '语音客户端已在系统托盘运行，可以关闭此窗口。'
                 return
             }
-        } catch {
-            # 模型加载完成前，本地识别服务还未开始监听。
+            if ($client.WaitForExit(150)) { throw "语音客户端已退出，请查看 $logFile" }
         }
-        if ($client.WaitForExit(200)) { break }
+        throw "语音客户端未能在 15 秒内就绪，请查看 $logFile"
+    } finally {
+        $env:VOICE_READY_FILE = $previousReady
+        Remove-Item -LiteralPath $ready -ErrorAction SilentlyContinue
     }
-    throw "语音客户端未能在 10 秒内就绪，请查看 $logFile"
 } finally {
     Pop-Location
 }

@@ -24,7 +24,8 @@ def microphone_icon(bg='#163932', fg='#71ebbf'):
 
 
 def render_tray_icon(tone='normal', *, bars=IDLE_BARS, bar_alpha=1.0, line_alpha=0.0,
-                     spinner_alpha=0.0, spinner_angle=0.0, spinner_span=240.0, spinner_radius=15.0) -> QIcon:
+                     spinner_alpha=0.0, spinner_angle=0.0, spinner_span=240.0, spinner_radius=15.0,
+                     sizes=(64,)) -> QIcon:
     bg, fg = TRAY_PALETTES[tone] if isinstance(tone, str) else tone
 
     def stroke(alpha, width=5.0):
@@ -32,32 +33,36 @@ def render_tray_icon(tone='normal', *, bars=IDLE_BARS, bar_alpha=1.0, line_alpha
         color.setAlphaF(alpha)
         return QPen(color, width, Qt.SolidLine, Qt.RoundCap)
 
-    image = QPixmap(64, 64)
-    image.fill(Qt.transparent)
-    with QPainter(image) as painter:
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.setBrush(QColor(bg))
-        painter.setPen(Qt.NoPen)
-        painter.drawEllipse(0, 0, 64, 64)
-        painter.setBrush(Qt.NoBrush)
-        if line_alpha > 0.01:
-            painter.setPen(stroke(line_alpha))
-            painter.drawLine(QPointF(14, 32), QPointF(50, 32))
-        if bar_alpha > 0.01:
-            painter.setPen(stroke(bar_alpha))
-            for index, height in enumerate(bars):
-                if height <= 0.4 and line_alpha >= 0.5:
-                    continue
-                x = 14 + index * 9
-                painter.drawLine(QPointF(x, 32 - height), QPointF(x, 32 + height))
-        if spinner_alpha > 0.01:
-            radius = spinner_radius
-            ring = QRectF(32 - radius, 32 - radius, radius * 2, radius * 2)
-            painter.setPen(stroke(0.22 * spinner_alpha))
-            painter.drawEllipse(ring)
-            painter.setPen(stroke(spinner_alpha, 5.5))
-            painter.drawArc(ring, int(-spinner_angle * 16), int(-spinner_span * 16))
-    return QIcon(image)
+    icon = QIcon()
+    for size in sizes:
+        image = QPixmap(size, size)
+        image.fill(Qt.transparent)
+        with QPainter(image) as painter:
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.scale(size / 64.0, size / 64.0)
+            painter.setBrush(QColor(bg))
+            painter.setPen(Qt.NoPen)
+            painter.drawEllipse(0, 0, 64, 64)
+            painter.setBrush(Qt.NoBrush)
+            if line_alpha > 0.01:
+                painter.setPen(stroke(line_alpha))
+                painter.drawLine(QPointF(14, 32), QPointF(50, 32))
+            if bar_alpha > 0.01:
+                painter.setPen(stroke(bar_alpha))
+                for index, height in enumerate(bars):
+                    if height <= 0.4 and line_alpha >= 0.5:
+                        continue
+                    x = 14 + index * 9
+                    painter.drawLine(QPointF(x, 32 - height), QPointF(x, 32 + height))
+            if spinner_alpha > 0.01:
+                radius = spinner_radius
+                ring = QRectF(32 - radius, 32 - radius, radius * 2, radius * 2)
+                painter.setPen(stroke(0.22 * spinner_alpha))
+                painter.drawEllipse(ring)
+                painter.setPen(stroke(spinner_alpha, 5.5))
+                painter.drawArc(ring, int(-spinner_angle * 16), int(-spinner_span * 16))
+        icon.addPixmap(image)
+    return icon
 
 
 class Hud(QWidget):
@@ -172,10 +177,14 @@ class Hud(QWidget):
 
 class TrayController(QSystemTrayIcon):
     def __init__(self, refresh, copy, select_mic, quit_app, *, hide_hud=False, on_toggle_hud=None,
-                 edit_hotwords=None, clipboard_sync=False, on_toggle_clipboard_sync=None):
-        static_icons = {tone: render_tray_icon(tone) for tone in TRAY_PALETTES}
+                 edit_hotwords=None, clipboard_sync=False, on_toggle_clipboard_sync=None, open_settings=None,
+                 on_icon_changed=None):
+        static_icons = {tone: render_tray_icon(tone, sizes=(16, 24, 32, 48, 64, 128)) for tone in TRAY_PALETTES}
         super().__init__(static_icons['normal'])
         self._static_icons = static_icons
+        self._on_icon_changed = on_icon_changed
+        self._open_settings = open_settings
+        self._current_icon = static_icons['normal']
         self._activity = 'idle'
         self._health = {'mic': None, 'hub': None}
         self._flash_tone = None
@@ -195,33 +204,27 @@ class TrayController(QSystemTrayIcon):
         self._anim_timer.timeout.connect(self._step_animation)
         self._flash_timer = QTimer(self, singleShot=True)
         self._flash_timer.timeout.connect(self._clear_flash)
+
         self.menu = QMenu()
-        self.status = self.menu.addAction('正在连接中枢…')
+        self.status = self.menu.addAction('正在初始化语音服务…')
         self.status.setEnabled(False)
-        self.menu.addAction('刷新词库', refresh)
-        if edit_hotwords is not None:
-            self.menu.addAction('编辑常用词', edit_hotwords)
-        self.hide_hud_action = self.menu.addAction('隐藏原生悬浮窗')
-        self.hide_hud_action.setCheckable(True)
-        self.hide_hud_action.setChecked(hide_hud)
-        if on_toggle_hud is not None:
-            self.hide_hud_action.toggled.connect(on_toggle_hud)
-        if on_toggle_clipboard_sync is not None:
-            self.clipboard_sync_action = self.menu.addAction('剪贴板文字同步')
-            self.clipboard_sync_action.setCheckable(True)
-            self.clipboard_sync_action.setChecked(clipboard_sync)
-            self.clipboard_sync_action.toggled.connect(on_toggle_clipboard_sync)
+        if open_settings is not None:
+            self.open_settings_action = self.menu.addAction('打开设置', open_settings)
+            self.activated.connect(self._on_activated)
         self.menu.addSeparator()
         self.menu.addAction('复制上次原稿', lambda: copy(False))
         self.menu.addAction('复制上次定稿', lambda: copy(True))
-        self.history = self.menu.addMenu('最近输入')
-        devices = self.menu.addMenu('选择麦克风')
-        for index, name in [(None, '系统默认')] + input_devices():
-            devices.addAction(name, lambda checked=False, device=index: select_mic(device))
         self.menu.addSeparator()
         self.menu.addAction('退出', quit_app)
         self.setContextMenu(self.menu)
         self.show()
+
+    def _on_activated(self, reason):
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick) and self._open_settings is not None:
+            self._open_settings()
+
+    def update_choices(self, hide_hud, clipboard_sync, device):
+        return None
 
     def current_tone(self) -> str:
         tones = (self._flash_tone, *self._health.values())
@@ -311,13 +314,19 @@ class TrayController(QSystemTrayIcon):
          self._spinner_radius, self._spinner_span) = target
         self._render_current()
 
+    def _apply_icon(self, icon):
+        self._current_icon = icon
+        self.setIcon(icon)
+        if self._on_icon_changed is not None:
+            self._on_icon_changed(icon)
+
     def _render_current(self, force=False):
         tone = self.current_tone()
         if self._activity == 'idle' and not self._anim_timer.isActive():
             key = ('static', tone)
             if force or key != self._last_frame:
                 self._last_frame = key
-                self.setIcon(self._static_icons[tone])
+                self._apply_icon(self._static_icons[tone])
             return
         key = (tone, tuple(round(bar, 1) for bar in self._bars), round(self._bar_alpha, 2),
                round(self._line_alpha, 2), round(self._spinner_alpha, 2), int(self._spinner_angle),
@@ -325,10 +334,10 @@ class TrayController(QSystemTrayIcon):
         if not force and key == self._last_frame:
             return
         self._last_frame = key
-        self.setIcon(render_tray_icon(tone, bars=self._bars, bar_alpha=self._bar_alpha,
-                                      line_alpha=self._line_alpha, spinner_alpha=self._spinner_alpha,
-                                      spinner_angle=self._spinner_angle, spinner_span=self._spinner_span,
-                                      spinner_radius=self._spinner_radius))
+        self._apply_icon(render_tray_icon(tone, bars=self._bars, bar_alpha=self._bar_alpha,
+                                          line_alpha=self._line_alpha, spinner_alpha=self._spinner_alpha,
+                                          spinner_angle=self._spinner_angle, spinner_span=self._spinner_span,
+                                          spinner_radius=self._spinner_radius, sizes=(32, 64)))
 
     def hide(self):
         self._anim_timer.stop()
@@ -340,8 +349,4 @@ class TrayController(QSystemTrayIcon):
         self.status.setText(text)
 
     def set_history(self, items):
-        self.history.clear()
-        for item in items:
-            text = item['text']
-            self.history.addAction(text[:32].replace('&', '&&'),
-                                   lambda checked=False, value=text: QApplication.clipboard().setText(value))
+        return None

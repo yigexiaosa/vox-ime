@@ -6,6 +6,10 @@ __pycache__/
 pc/models/
 pc/logs/
 pc/hotwords.txt
+/pc/config.json
+/pc/secrets.json
+/pc/state.json
+/pc/.*.json.*.tmp
 hub/data/
 *.db
 *.log

@@ -2,6 +2,7 @@ import hashlib
 import json
 import logging
 from threading import Event, Lock, Thread
+from time import monotonic
 
 import httpx
 import pywintypes
@@ -14,6 +15,32 @@ from .injector import exclusion_formats, open_clipboard, write_clipboard
 
 def clipboard_endpoint(webdav_url: str) -> str:
     return f"{webdav_url.rstrip('/')}/clipboard/SyncClipboard.json"
+
+
+def test_webdav_connection(webdav_url: str, user: str, password: str, *, client=None) -> tuple[bool, str]:
+    url = (webdav_url or '').strip()
+    if not url:
+        return False, '请先填写 WebDAV 地址'
+    start = monotonic()
+    http = client or httpx.Client(
+        auth=(user, password) if user or password else None,
+        trust_env=False,
+        timeout=5.0,
+    )
+    try:
+        response = http.request('PROPFIND', url.rstrip('/') + '/', headers={'Depth': '0'})
+        if response.status_code in (200, 204, 207):
+            return True, f'连接成功 · {(monotonic() - start) * 1000:.0f} 毫秒'
+        if response.status_code in (401, 403):
+            return False, f'认证失败 · HTTP {response.status_code}'
+        return False, f'服务异常 · HTTP {response.status_code}'
+    except httpx.TimeoutException:
+        return False, '连接超时'
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+        return False, '无法连接 WebDAV 服务'
+    finally:
+        if client is None:
+            http.close()
 
 
 def text_hash(text: str) -> str:

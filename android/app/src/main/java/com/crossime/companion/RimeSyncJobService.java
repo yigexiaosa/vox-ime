@@ -44,7 +44,7 @@ public final class RimeSyncJobService extends JobService {
             status = "服务返回 HTTP " + e.status + (e.status == 401 ? "，请检查密码或中枢令牌" : "");
             retry = e.status >= 500;
         } catch (UnknownHostException | SocketException | SocketTimeoutException e) {
-            status = "连接失败，请检查 FlClash 和内网地址";
+            status = "连接失败，请检查网络或 WebDAV 地址";
             retry = true;
         } catch (FileNotFoundException | SecurityException e) {
             status = "请检查目录授权、设备标识，并先在中州韵里同步一次";

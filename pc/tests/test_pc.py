@@ -513,8 +513,8 @@ def test_widgets():
     app = QApplication.instance() or QApplication([])
     hud = Hud()
     tray = TrayController(lambda: None, lambda _: None, lambda _: None, app.quit)
-    tray.set_history([{'text': '语音输入'}])
-    assert tray.history.actions()[0].text() == '语音输入'
+    tray.set_status('就绪')
+    assert tray.status.text() == '就绪'
     hud.preview('预览')
     assert hud.text.text() == '预览' and Controller
     tray.hide()

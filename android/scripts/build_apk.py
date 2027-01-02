@@ -18,7 +18,8 @@ CACHE = ROOT / 'downloads/android/official'
 PACKAGE = 'com.crossime.companion'
 ANDROID_ONLY = {'MainActivity', 'SecretPrefs', 'RimeSyncJobService', 'SafSyncStorage',
                 'LocalSenseVoiceEngine', 'VoiceInputMethodService', 'VoiceEngineService',
-                'LocalOcrEngine', 'ScreenContextService', 'ScreenContextCollector'}
+                'LocalOcrEngine', 'ScreenContextService', 'ScreenContextCollector',
+                'PipelineLiveBus', 'VoxUi', 'PipelineBannerView'}
 SHERPA = ('https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-2.0.4.aar',
           '1a0408dd0b315e20c2f7a340476c56e5581e923f44e0dc38e9f7750640905efc')
 KOTLIN = ('https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/1.7.22/kotlin-stdlib-1.7.22.jar',

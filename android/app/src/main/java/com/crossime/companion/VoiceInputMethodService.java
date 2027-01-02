@@ -17,7 +17,7 @@ import java.util.concurrent.*;
 import static android.view.ViewGroup.LayoutParams.*;
 
 public final class VoiceInputMethodService extends InputMethodService {
-    private static final int TEAL = 0xff006b61, INK = 0xff172e36, MINT = 0xffdef2ee;
+    private static final int PAPER = 0xFFF3EFEA, INK = 0xFF111111, LIME = 0xFFDAEF68, LIME_SOFT = 0xFFF1F7CC;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService microphone = Executors.newSingleThreadExecutor();
     private final ExecutorService inference = Executors.newSingleThreadExecutor();
@@ -92,10 +92,10 @@ public final class VoiceInputMethodService extends InputMethodService {
     }
     private TextView label(LinearLayout line, boolean chip) {
         TextView text = new TextView(this);
-        text.setTextColor(chip ? TEAL : INK);
-        text.setTextSize(14);
-        text.setPadding(dp(8), dp(4), dp(8), dp(4));
-        if (chip) text.setBackground(background(MINT));
+        text.setTextColor(INK);
+        text.setTextSize(13);
+        text.setPadding(dp(10), dp(4), dp(10), dp(4));
+        if (chip) text.setBackground(background(LIME_SOFT));
         LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(chip ? WRAP_CONTENT : 0, WRAP_CONTENT, chip ? 0 : 1);
         layout.setMarginEnd(dp(4));
         line.addView(text, layout);
@@ -103,10 +103,11 @@ public final class VoiceInputMethodService extends InputMethodService {
     }
     private Button button(LinearLayout line, String title, float weight, Runnable click) {
         Button key = new Button(this);
+        key.setAllCaps(false);
         key.setText(title);
-        key.setTextSize(weight > 1 ? 17 : 14);
-        key.setTextColor(weight > 1 ? Color.WHITE : TEAL);
-        key.setBackground(background(weight > 1 ? TEAL : Color.WHITE));
+        key.setTextSize(weight > 1 ? 16 : 14);
+        key.setTextColor(weight > 1 ? Color.WHITE : INK);
+        key.setBackground(background(weight > 1 ? INK : Color.WHITE));
         key.setPadding(0, 0, 0, 0);
         key.setOnClickListener(v -> click.run());
         LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(0, dp(48), weight);
@@ -117,14 +118,14 @@ public final class VoiceInputMethodService extends InputMethodService {
     @Override public View onCreateInputView() {
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setBackgroundColor(0xfff3f6f8);
-        panel.setPadding(dp(10), dp(12), dp(10), dp(10));
+        panel.setBackgroundColor(PAPER);
+        panel.setPadding(dp(12), dp(12), dp(12), dp(12));
         LinearLayout header = row(panel);
         route = label(header, true);
         mode = label(header, true);
         status = label(header, false);
         preview = new TextView(this);
-        preview.setTextSize(18);
+        preview.setTextSize(17);
         preview.setTextColor(INK);
         preview.setLines(3);
         preview.setEllipsize(TextUtils.TruncateAt.END);
@@ -132,8 +133,8 @@ public final class VoiceInputMethodService extends InputMethodService {
         preview.setPadding(dp(8), dp(6), dp(8), dp(6));
         panel.addView(preview, MATCH_PARENT, WRAP_CONTENT);
         meter = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        meter.setProgressTintList(android.content.res.ColorStateList.valueOf(TEAL));
-        panel.addView(meter, MATCH_PARENT, dp(6));
+        meter.setProgressTintList(android.content.res.ColorStateList.valueOf(INK));
+        panel.addView(meter, MATCH_PARENT, dp(5));
         LinearLayout controls = row(panel);
         action = button(controls, "开始说话", 2, this::primary);
         cancel = button(controls, "取消", 1, () -> abandon("已取消"));
@@ -211,6 +212,7 @@ public final class VoiceInputMethodService extends InputMethodService {
         preview.setText("");
         preview.setHint(context.rewrite() ? "说出修改要求，原文会保留到改写成功" : "请说话，结束时点「说完了」");
         controls(LocalSenseVoiceEngine.isModelReady(this) ? "正在听…" : "仅云端 · 正在听…");
+        PipelineLiveBus.emitRecordingStart();
         microphone.execute(() -> capture(session));
     }
     private boolean active(Session s) {
@@ -235,6 +237,12 @@ public final class VoiceInputMethodService extends InputMethodService {
                 if (s.stopping && count <= 0) break;
                 if (count <= 0) throw new IllegalStateException();
                 total += count;
+                double sum = 0.0;
+                for (int i = 0; i < count; i++) {
+                    double norm = buffer[i] / 32768.0;
+                    sum += norm * norm;
+                }
+                PipelineLiveBus.emitAudioLevel((float) Math.sqrt(sum / count));
                 boolean previewDue = s.speech.append(buffer, count);
                 int level = Math.min(100, Math.max(0, (int)((s.speech.detector.lastLevelDb() + 60) * 2)));
                 main.post(() -> { if (active(s) && !s.stopping) meter.setProgress(level); });
@@ -278,6 +286,7 @@ public final class VoiceInputMethodService extends InputMethodService {
         }
     }
     private void showDraft(Session s, String text, int stage) {
+        if (stage == 1) PipelineLiveBus.emitDraft(text);
         main.post(() -> {
             if (!active(s) || (stage < 2 && s.cloudAsrReady)) return;
             if (stage >= 2) controls("已转写，正在精校…");
@@ -299,12 +308,16 @@ public final class VoiceInputMethodService extends InputMethodService {
         }
         String draft = s.speech.currentDraft();
         if (s.cancelled) return;
+        PipelineLiveBus.emitRefining();
         if (s.routeMode != VoiceRouteMode.LOCAL) s.finishPreviewTask = inference.submit(() -> finishPreview(s));
         s.request = network.submit(() -> {
             if (s.cancelled || settings.voiceRouteMode() != s.routeMode) {
                 main.post(() -> { if (current == s) abandon("语音模式已改变"); }); return;
             }
             try {
+                final long startNs = System.nanoTime();
+                final long[] asrDoneNs = {0L};
+                final long[] asrMsBox = {-1L};
                 VoiceFinalizer finalizer = settings.voiceFinalizer();
                 byte[] wav = s.routeMode == VoiceRouteMode.LOCAL ? null : s.speech.recordedWav();
                 VoiceResult result = finalizer.finalizeVoice(wav, draft, s.context, () -> {
@@ -314,8 +327,17 @@ public final class VoiceInputMethodService extends InputMethodService {
                 }, s.speech::finalizeLocal, (text, displayPreview) -> {
                     s.cloudAsrReady = true;
                     s.cancelLocalTail();
+                    asrDoneNs[0] = System.nanoTime();
+                    asrMsBox[0] = Math.max(1L, (asrDoneNs[0] - startNs) / 1_000_000L);
+                    PipelineLiveBus.emitCloudAsr(text, asrMsBox[0]);
                     if (displayPreview) showDraft(s, text, 2);
                 });
+                long llmStartNs = asrDoneNs[0] > 0 ? asrDoneNs[0] : startNs;
+                long llmMs = "ok".equals(result.llmStatus)
+                        ? Math.max(1L, (System.nanoTime() - llmStartNs) / 1_000_000L) : -1L;
+                String latestDraft = s.speech.currentDraft();
+                PipelineLiveBus.emitDone(latestDraft.isEmpty() ? draft : latestDraft,
+                        result.asrText, result.text, asrMsBox[0], llmMs, result.llmStatus);
                 main.post(() -> commit(s, result));
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
@@ -356,6 +378,7 @@ public final class VoiceInputMethodService extends InputMethodService {
         current = null;
         generation++;
         if (s != null) {
+            PipelineLiveBus.emitIdle();
             s.cancelled = true;
             s.cancelLocalTail();
             if (s.screenFuture != null) s.screenFuture.cancel(true);

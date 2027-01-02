@@ -2,7 +2,7 @@
 
 ## 输入流程
 
-Windows 用 SenseVoice 本机识别，语音键默认按住右 Alt，轻触少于 250 毫秒会取消，松手防抖默认 150 毫秒。`pythonw.exe` 托盘客户端默认写入 `pc/logs/voice_pc.log`，保留两份轮转备份。`-Console` 保持前台，`--debug` 开启详细日志。托盘图标红色表示错误，黄色表示服务降级。主动选择离线可正常使用。
+Windows 用 SenseVoice 本机识别，语音键默认按住右 Alt，轻触少于 250 毫秒会取消，松手防抖默认 60 毫秒。`pythonw.exe` 托盘客户端默认写入 `pc/logs/voice_pc.log`，保留两份轮转备份。`-Console` 保持前台，`--debug` 开启详细日志。左键单击托盘图标打开设置页，右键提供复制原稿/定稿与退出；托盘图标红色表示错误，黄色表示服务降级。主动关闭云端开关即可离线使用。
 
 Android 伴侣可独立录音，也可通过签名权限接收定制小企鹅的 PCM。开始时绑定输入框和选区，松手停止采集，先排完最后一块音频。等待云端期间，本机继续解码尾音并更新预编辑。定稿或取消后丢弃迟到的回调。上滑到取消区域再松开可放弃录音。单次 Android 最长 90 秒，Windows 最长 120 秒。
 
@@ -12,8 +12,8 @@ Windows 无桥接时使用 UI Automation、浮窗、临时剪贴板，支持时�
 
 - Windows `local` 只取本机结果。`direct` 用本机配置直连。`hub` 只向中枢请求，失败时本机兜底。`auto` 若配置 Hub 则先请求 Hub，连接或请求失败时可转到直连。需要严格控制接收方时固定路线。WebDAV 同步独立配置。
 - 直连优先百炼，失败时尝试 OpenAI 兼容 ASR。中枢还可在两者之间调用电脑的 `/v1/transcribe`，需要配置 `PC_ASR_URL` 和独立的 `PC_ASR_AUTH_TOKEN`。电脑默认监听 `127.0.0.1:8766`，令牌为空时拒绝转写。Windows 出站音频优先 Ogg Opus，失败时 WAV，Android 使用 WAV。
-- 千问结果移除末尾连续的中文句号。普通听写按汉字和连续英文数字词组计数，简单短句默认 1–3 单位直出，4–12 轻校，13–40 去冗，41 起重组。口癖、重复、改口等会提前提高等级。`DIRECT_MAX_UNITS=0` 关闭短句直出。选区走改写。模型输出过短会触发保留原文的保护。
-- 识屏默认关闭。Windows 可用 `SCREEN_OCR_ENABLED=true`，本机截取光标附近区域，默认最多 32 个框、1200 个字符。可用 `SCREEN_OCR_DEVICE=cpu` 固定 CPU。Android 可在伴侣里选择只用词库、无障碍文本、OCR 或自动。画面不随请求传输，提取的文字和术语可能发送到配置的服务器。关闭识屏不影响光标前文和选区。
+- 千问结果移除末尾连续的中文句号。普通听写按汉字和连续英文数字词组计数，简单短句默认 1–3 单位直出，4–12 轻校，13–40 去冗，41 起重组。口癖、重复、改口等会提前提高等级。可在设置页「校对」或 `pc/config.json` 中将 `refine.direct_max_units` 设为 `0` 关闭短句直出。选区走改写。模型输出过短会触发保留原文的保护。
+- 识屏默认关闭。Windows 可在设置页「同步」或 `pc/config.json` 开启 `ocr.enabled`，本机截取光标附近区域，默认最多 32 个框、1200 个字符，可在「参数」页或 `ocr.device` 固定为 `cpu`。Android 可在「输入」页选择只用词库、无障碍文本、OCR 或自动。画面不随请求传输，提取的文字和术语可能发送到配置的服务器。关闭识屏不影响光标前文和选区。
 
 ## 自托管接口
 
@@ -31,9 +31,9 @@ Windows 无桥接时使用 UI Automation、浮窗、临时剪贴板，支持时�
 
 ## 同步
 
-Windows 编辑托盘常用词会创建 `pc/hotwords.txt`。中枢路线会同步手填词，直连路线使用本地词表。Rime 需要为每个设备设置唯一 `installation_id`，使其匹配 `RIME_DEVICE_ID` 或手机设备标识。配置 `RIME_SYNC_DIR` 和 WebDAV 后执行 `pc/.venv/Scripts/python.exe pc/scripts/sync_rime.py`。Android 通过系统文件选择器授权 Rime 同步目录。同步交换 `*.userdb.txt` 快照，避免直接复制活动数据库。首次部署前备份词库。
+Windows 在设置页底栏或「同步」页打开常用词会创建 `pc/hotwords.txt`。直连路线使用本地词表。Rime 需要为每个设备设置唯一 `installation_id`，使其匹配 `sync.rime_device_id` 或手机设备标识。配置 `sync.rime_sync_dir`（留空默认 `%APPDATA%\Rime\sync`）和 WebDAV 后执行 `pc/.venv/Scripts/python.exe pc/scripts/sync_rime.py`。Android 通过系统文件选择器授权 Rime 同步目录。同步交换 `*.userdb.txt` 快照，避免直接复制活动数据库。首次部署前备份词库。
 
-Windows 在托盘启用文字同步，配置 WebDAV 根地址和账号。手机使用支持 SyncClipboard 协议的插件，指向同一 WebDAV 服务的 `/clipboard/` 目录。Windows 只处理 `SyncClipboard.json` 的文本，默认上限十万字符，每两秒检查远端。第一次启动跳过现有剪贴板。服务保存最近一条，历史由 Win+V 和各输入法各自管理。手机第三方插件可能另行处理文件，请单独核实权限。用户名密码、验证码和其他敏感文本仍可能被复制和同步。
+Windows 在设置页「同步」启用剪贴板文字同步，配置 WebDAV 根地址和账号（可点击「测试连接」验证）。手机使用支持 SyncClipboard 协议的插件，指向同一 WebDAV 服务的 `/clipboard/` 目录。Windows 只处理 `SyncClipboard.json` 的文本，默认上限十万字符，每两秒检查远端。第一次启动跳过现有剪贴板。服务保存最近一条，历史由 Win+V 和各输入法各自管理。手机第三方插件可能另行处理文件，请单独核实权限。用户名密码、验证码和其他敏感文本仍可能被复制和同步。
 
 ## Android 构建与安装
 

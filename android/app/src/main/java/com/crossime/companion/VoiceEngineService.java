@@ -81,6 +81,12 @@ public final class VoiceEngineService extends Service {
         else if (!s.finishing && message.what == MSG_AUDIO) {
             short[] pcm = data.getShortArray(KEY_PCM);
             if (pcm == null || pcm.length == 0 || pcm.length > 6400) { error(s, "录音数据异常"); return true; }
+            double sum = 0.0;
+            for (short sample : pcm) {
+                double norm = sample / 32768.0;
+                sum += norm * norm;
+            }
+            PipelineLiveBus.emitAudioLevel((float) Math.sqrt(sum / pcm.length));
             s.queuedSamples += pcm.length;
             if (s.speech.append(pcm, pcm.length) && s.previewScheduled.compareAndSet(false, true)) {
                 inference.execute(() -> preview(s));
@@ -90,6 +96,7 @@ public final class VoiceEngineService extends Service {
         return true;
     }
     private void postPreview(Session s, String text, int stage) {
+        if (stage == 1) PipelineLiveBus.emitDraft(text);
         main.post(() -> {
             if (active != s || s.cancelled || (stage < 2 && s.cloudAsrReady)) return;
             reply(s, MSG_PREVIEW, text, "", null);
@@ -136,6 +143,9 @@ public final class VoiceEngineService extends Service {
         if (s.route == VoiceRouteMode.LOCAL) {
             if (s.context.rewrite()) error(s, "离线模式不支持改写，已保留选区");
             else if (!LocalSenseVoiceEngine.isModelReady(this)) error(s, "未找到本机模型");
+            else PipelineLiveBus.emitRecordingStart();
+        } else {
+            PipelineLiveBus.emitRecordingStart();
         }
     }
     private void finish(Session s) {
@@ -146,6 +156,7 @@ public final class VoiceEngineService extends Service {
             return;
         }
         String draft = s.speech.currentDraft();
+        PipelineLiveBus.emitRefining();
         reply(s, MSG_REFINING, draft, "", null);
         if (active != s) return;
         if (s.route == VoiceRouteMode.LOCAL) {
@@ -154,6 +165,7 @@ public final class VoiceEngineService extends Service {
                 try {
                     String text = s.speech.finalizeLocal();
                     VoiceResult result = new VoiceFinalizer(VoiceRouteMode.LOCAL, null, null).finalizeVoice(null, text, s.context);
+                    PipelineLiveBus.emitDone(text, text, result.text, -1L, -1L, result.llmStatus);
                     main.post(() -> reply(s, MSG_DONE, result.text, result.notice, result));
                 } catch (RuntimeException failure) { main.post(() -> error(s, "本机识别失败")); }
             });
@@ -169,6 +181,9 @@ public final class VoiceEngineService extends Service {
             VoiceFinalizer finalizer = settings.voiceFinalizer();
             if (s.route != settings.voiceRouteMode()) { main.post(() -> error(s, "语音配置已更改，请重试")); return; }
             if (s.cancelled) return;
+            final long startNs = System.nanoTime();
+            final long[] asrDoneNs = {0L};
+            final long[] asrMsBox = {-1L};
             VoiceResult result = finalizer.finalizeVoice(wav, draft, s.context, () -> {
                 VoiceContext enriched = ScreenContextCollector.awaitContext(s.context, s.screenFuture, s.releasedAt);
                 if (s.cancelled || s.route != settings.voiceRouteMode()) throw new InterruptedException();
@@ -176,8 +191,17 @@ public final class VoiceEngineService extends Service {
             }, s.speech::finalizeLocal, (text, displayPreview) -> {
                 s.cloudAsrReady = true;
                 s.cancelLocalTail();
+                asrDoneNs[0] = System.nanoTime();
+                asrMsBox[0] = Math.max(1L, (asrDoneNs[0] - startNs) / 1_000_000L);
+                PipelineLiveBus.emitCloudAsr(text, asrMsBox[0]);
                 if (displayPreview) postPreview(s, text, 2);
             });
+            long llmStartNs = asrDoneNs[0] > 0 ? asrDoneNs[0] : startNs;
+            long llmMs = "ok".equals(result.llmStatus)
+                    ? Math.max(1L, (System.nanoTime() - llmStartNs) / 1_000_000L) : -1L;
+            String latestDraft = s.speech.currentDraft();
+            PipelineLiveBus.emitDone(latestDraft.isEmpty() ? draft : latestDraft,
+                    result.asrText, result.text, asrMsBox[0], llmMs, result.llmStatus);
             main.post(() -> reply(s, MSG_DONE, result.text, result.notice, result));
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
@@ -197,7 +221,10 @@ public final class VoiceEngineService extends Service {
         }
         try { client.send(response); return true; } catch (RemoteException gone) { return false; }
     }
-    private void error(Session s, String notice) { reply(s, MSG_ERROR, "", notice, null); }
+    private void error(Session s, String notice) {
+        PipelineLiveBus.emitIdle();
+        reply(s, MSG_ERROR, "", notice, null);
+    }
     private void reply(Session s, int what, String text, String notice, VoiceResult result) {
         if (active != s) return;
         if (!send(s.client, s.id, what, text, notice, result) || what == MSG_ERROR || what == MSG_DONE) cancel();
@@ -207,6 +234,7 @@ public final class VoiceEngineService extends Service {
         active = null;
         if (s == null) return;
         s.cancelled = true;
+        if (!s.finishing) PipelineLiveBus.emitIdle();
         s.cancelLocalTail();
         if (s.screenFuture != null) s.screenFuture.cancel(true);
         main.removeCallbacks(idleUnload);

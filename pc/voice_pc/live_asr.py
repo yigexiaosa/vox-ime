@@ -9,13 +9,13 @@ FRAME = 320
 
 
 class PauseDetector:
-    MARGIN_DB = 9.0
-    TAIL_MARGIN_DB = 6.0
-    MIN_SPEECH_DB = -44.0
-    MAX_FLOOR_DB = -32.0
-    ONSET_FRAMES = 4
-
-    def __init__(self, initial_floor_db: float | None = None):
+    def __init__(self, initial_floor_db: float | None = None, *, margin_db=9.0, tail_margin_db=6.0,
+                 min_speech_db=-44.0, max_floor_db=-32.0, onset_frames=4):
+        self.margin_db = margin_db
+        self.tail_margin_db = tail_margin_db
+        self.min_speech_db = min_speech_db
+        self.max_floor_db = max_floor_db
+        self.onset_frames = onset_frames
         self.position = 0
         self.last_speech_end = 0
         self.last_activity_end = 0
@@ -23,7 +23,7 @@ class PauseDetector:
         self._levels = deque(maxlen=150)
         self._fixed_base_floor = isinstance(initial_floor_db, (int, float))
         if self._fixed_base_floor:
-            self._floor = min(self.MAX_FLOOR_DB, float(initial_floor_db))
+            self._floor = min(self.max_floor_db, float(initial_floor_db))
             # 按键声和开头的语音不应立即覆盖空闲时测得的底噪。
             self._levels.extend([self._floor] * 15)
         else:
@@ -54,15 +54,15 @@ class PauseDetector:
             self._levels.append(float(level))
             if len(self._levels) >= 5 and self.position % (FRAME * 5) == 0:
                 # 连续有声段不能被逐渐当成底噪，保留大音量语音的检测余量。
-                self._floor = min(self.MAX_FLOOR_DB, float(np.percentile(self._levels, 15)))
+                self._floor = min(self.max_floor_db, float(np.percentile(self._levels, 15)))
                 if not self._fixed_base_floor and not self.speech_started:
                     self._base_floor = self._floor
             # 连续说话会抬高动态门限，收尾时用开口前的底噪判断轻声尾音。
-            if level > max(self.MIN_SPEECH_DB, self._base_floor + self.TAIL_MARGIN_DB):
+            if level > max(self.min_speech_db, self._base_floor + self.tail_margin_db):
                 self.last_activity_end = self.position
-            if level > max(self.MIN_SPEECH_DB, self._floor + self.MARGIN_DB):
+            if level > max(self.min_speech_db, self._floor + self.margin_db):
                 self._onset += 1
-                if self._onset >= self.ONSET_FRAMES:
+                if self._onset >= self.onset_frames:
                     self.speech_started = True
                     self.last_speech_end = self.position
             else:
@@ -88,14 +88,17 @@ def join_segments(parts: list[str]) -> str:
 class LiveAsrSession:
     def __init__(self, transcribe_fn: Callable[[np.ndarray], str], pause_sec=0.3, periodic_sec=1.2,
                  commit_min_sec=12.0, commit_pause_sec=0.5, commit_force_sec=24.0,
-                 initial_floor_db: float | None = None):
+                 initial_floor_db: float | None = None, *, vad_margin_db=9., vad_tail_margin_db=6.,
+                 vad_min_speech_db=-44., vad_max_floor_db=-32., vad_onset_frames=4):
         self.transcribe = transcribe_fn
         self.pause_sec = pause_sec
         self.periodic_sec = periodic_sec
         self.commit_min_sec = commit_min_sec
         self.commit_pause_sec = commit_pause_sec
         self.commit_force_sec = commit_force_sec
-        self.detector = PauseDetector(initial_floor_db)
+        self.detector = PauseDetector(initial_floor_db, margin_db=vad_margin_db, tail_margin_db=vad_tail_margin_db,
+                                      min_speech_db=vad_min_speech_db, max_floor_db=vad_max_floor_db,
+                                      onset_frames=vad_onset_frames)
         self.committed_samples = 0
         self.committed_texts = []
         self.total_samples = 0
